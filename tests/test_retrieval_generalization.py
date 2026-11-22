@@ -238,3 +238,53 @@ def test_architecture_evidence_terms_cover_lstm_chunk_and_reject_unrelated_chunk
 
     assert matches_evidence(SyntheticChunk("two stacked LSTM layers with 64 hidden units"))
     assert not matches_evidence(SyntheticChunk("The committee met on Tuesday."))
+
+
+def test_multi_part_query_keeps_detailed_procedure_section():
+    from langchain_core.documents import Document
+
+    overview = Document(
+        page_content="The device model uses a sensor and provides stable recognition.",
+        metadata={"section_title": "System Architecture"},
+    )
+    detail = Document(
+        page_content=(
+            "To clean the filter, rinse it under running water and allow it to dry "
+            "fully before reuse. This prevents residue from affecting operation."
+        ),
+        metadata={"section_title": "Maintenance Procedure"},
+    )
+
+    def answer_context(question):
+        pipeline = rag_pipeline_module.RAGPipeline.__new__(rag_pipeline_module.RAGPipeline)
+        pipeline._intercept_metadata_query = lambda *args: None
+        pipeline._rewrite_query = lambda value: value
+        pipeline._detect_sections = lambda value: ["model"] if "model" in value.lower() else []
+        pipeline._build_conversation_context = lambda *args, **kwargs: ""
+        pipeline._build_metadata_filter = lambda *args, **kwargs: None
+        pipeline._is_table_query = lambda value: False
+        pipeline._is_exact_fact_query = lambda value: False
+        pipeline._retrieve = lambda *args, **kwargs: [(overview, 95.0), (detail, 90.0)]
+        pipeline._exact_fact_evidence = lambda *args, **kwargs: []
+        pipeline._is_architecture_detail_query = lambda value: False
+        pipeline._trace_enabled = lambda: False
+        pipeline.strict_grounding = False
+        pipeline.history = type("History", (), {"add_entry": lambda self, **kwargs: None})()
+        pipeline.llm_manager = type(
+            "LLM", (), {"generate_answer": lambda self, **kwargs: "Synthetic answer"}
+        )()
+        pipeline.confidence_scorer = type(
+            "Scorer", (), {"score": lambda self, **kwargs: {"composite_score": 90.0}}
+        )()
+        pipeline._get_retrieval_mode_display = lambda: "synthetic"
+        result = pipeline.query(user_id="synthetic-user", question=question)
+        return result["context"]
+
+    multipart_context = answer_context(
+        "What is the device model, how is its filter cleaned, and why should it dry before reuse?"
+    )
+    assert any("rinse it under running water" in item["content"] for item in multipart_context)
+
+    single_part_context = answer_context("What is the device model?")
+    assert any("sensor" in item["content"] for item in single_part_context)
+    assert all("rinse it under running water" not in item["content"] for item in single_part_context)

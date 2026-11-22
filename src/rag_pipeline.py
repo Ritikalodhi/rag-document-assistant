@@ -808,6 +808,44 @@ class RAGPipeline:
         return False
 
     @staticmethod
+    def _multi_part_section_keep_predicate(question: str, existing_predicate=None):
+        """Preserve retrieved chunks that support a distinct part of a query.
+
+        Section labels are useful routing hints, but a query can mention a
+        content term such as "model" while asking for evidence from another
+        section. For multi-part questions, keep section-mismatched chunks when
+        their content matches a requested part.
+        """
+        scorer = AnswerConfidenceScorer
+        parts = [
+            scorer._content_tokens(part)
+            for part in scorer._requested_parts(question)
+        ]
+        parts = [tokens for tokens in parts if tokens]
+        if len(parts) <= 1:
+            return existing_predicate
+
+        def matches_requested_part(doc) -> bool:
+            if existing_predicate and existing_predicate(doc):
+                return True
+            context_tokens = scorer._content_tokens(doc.page_content or "")
+            context_stems = {scorer._stem(token) for token in context_tokens}
+            for part_tokens in parts:
+                overlap = sum(
+                    1 for token in part_tokens
+                    if scorer._tokens_match(token, context_tokens, context_stems)
+                )
+                minimum_overlap = (
+                    1 if len(part_tokens) <= 2
+                    else max(2, (len(part_tokens) + 2) // 3)
+                )
+                if overlap >= minimum_overlap:
+                    return True
+            return False
+
+        return matches_requested_part
+
+    @staticmethod
     def _is_table_query(question: str) -> bool:
         """Return True when the question should use table retrieval.
 
@@ -1465,8 +1503,9 @@ class RAGPipeline:
             if self._is_architecture_detail_query(rewritten_query)
             else None
         )
+        section_keep = self._multi_part_section_keep_predicate(question, arch_keep)
         _, unique_scored = self._dedup_and_filter(
-            scored_docs, sections, k, keep_predicate=arch_keep,
+            scored_docs, sections, k, keep_predicate=section_keep,
         )
 
         if self._trace_enabled():
@@ -1726,8 +1765,9 @@ class RAGPipeline:
                 if self._is_architecture_detail_query(rewritten_query)
                 else None
             )
+            section_keep = self._multi_part_section_keep_predicate(question, arch_keep)
             scored_docs, unique_scored = self._dedup_and_filter(
-                scored_docs, sections, k, keep_predicate=arch_keep,
+                scored_docs, sections, k, keep_predicate=section_keep,
             )
 
             if self._trace_enabled():
