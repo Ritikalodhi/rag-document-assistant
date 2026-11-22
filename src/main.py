@@ -3,6 +3,7 @@
 import os
 import sys
 import uuid
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,6 +26,37 @@ except ImportError:  # pragma: no cover - optional dependency
 
 rag: RAGPipeline | None = None
 worker: BackgroundWorker | None = None
+
+
+def _internal_error(error: Exception, context: str) -> HTTPException:
+    """Log unexpected details internally and return a safe API error."""
+    logger.exception("Unexpected error while {}: {}", context, error)
+    return HTTPException(
+        status_code=500,
+        detail="Something went wrong while processing your request.",
+    )
+
+
+def _process_upload(contents: bytes, file_path: Path, filename: str, user_id: str, collection_id: str | None):
+    """Write and ingest an uploaded document in a worker thread."""
+    succeeded = False
+    try:
+        file_path.write_bytes(contents)
+        result = rag.add_document(user_id=user_id, file_path=str(file_path), collection_id=collection_id)
+        if result["success"]:
+            succeeded = True
+            return UploadResponse(
+                filename=filename,
+                success=True,
+                message="Uploaded successfully",
+                chunks=result["chunks"],
+                doc_id=result.get("doc_id"),
+                collection_id=result.get("collection_id"),
+            )
+        raise HTTPException(status_code=500, detail=f"Processing error: {result['error']}")
+    finally:
+        if not succeeded and file_path.exists():
+            file_path.unlink(missing_ok=True)
 
 
 def _setup_logging() -> None:
@@ -237,23 +269,14 @@ async def upload_document(file: UploadFile = File(...), collection_id: str | Non
     # Use UUID prefix to avoid filename collisions between users/uploads
     unique_name = f"{uuid.uuid4().hex}_{safe_name}"
     file_path = DOCUMENT_DIR / unique_name
-    succeeded = False
     try:
-        file_path.write_bytes(contents)
-        result = rag.add_document(user_id=user_id, file_path=str(file_path), collection_id=collection_id)
-        if result["success"]:
-            succeeded = True
-            return UploadResponse(filename=safe_name, success=True, message="Uploaded successfully",
-                chunks=result["chunks"], doc_id=result.get("doc_id"), collection_id=result.get("collection_id"))
-        raise HTTPException(status_code=500, detail=f"Processing error: {result['error']}")
+        return await asyncio.to_thread(
+            _process_upload, contents, file_path, safe_name, user_id, collection_id
+        )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Upload error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        if not succeeded and file_path.exists():
-            file_path.unlink(missing_ok=True)
+        raise _internal_error(e, "processing uploaded document") from e
 
 @app.post("/api/upload/async", response_model=AsyncUploadResponse, status_code=202, tags=["Documents"])
 async def upload_document_async(file: UploadFile = File(...), collection_id: str | None = None, user_id: str = Depends(get_current_user_id)):
@@ -274,17 +297,22 @@ async def upload_document_async(file: UploadFile = File(...), collection_id: str
     unique_name = f"{uuid.uuid4().hex}_{safe_name}"
     file_path = DOCUMENT_DIR / unique_name
     try:
-        file_path.write_bytes(contents)
+        await asyncio.to_thread(file_path.write_bytes, contents)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise _internal_error(exc, "saving uploaded document") from exc
 
-    job_id = job_store.create_job(user_id=user_id, filename=unique_name, collection_id=collection_id)
+    job_id = await asyncio.to_thread(
+        job_store.create_job,
+        user_id=user_id,
+        filename=unique_name,
+        collection_id=collection_id,
+    )
 
     return AsyncUploadResponse(job_id=job_id, status="queued", message="Upload accepted and is being processed.")
 
 @app.get("/api/upload/async/{job_id}", response_model=AsyncJobStatusResponse, tags=["Documents"])
 async def get_async_job_status(job_id: str, user_id: str = Depends(get_current_user_id)):
-    job = job_store.get_job(job_id)
+    job = await asyncio.to_thread(job_store.get_job, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found.")
     # Ownership check: don't reveal existence of other users' jobs
@@ -293,14 +321,14 @@ async def get_async_job_status(job_id: str, user_id: str = Depends(get_current_u
     return AsyncJobStatusResponse(**job)
 
 @app.get("/api/documents", tags=["Documents"])
-async def list_documents(user_id: str = Depends(get_current_user_id)):
+def list_documents(user_id: str = Depends(get_current_user_id)):
     try:
         return {"documents": rag.list_documents(user_id=user_id)}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "listing documents") from e
 
 @app.get("/api/documents/{doc_id}", tags=["Documents"])
-async def get_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def get_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         doc = rag.get_document(user_id=user_id, doc_id=doc_id)
         if doc is None:
@@ -309,10 +337,10 @@ async def get_document(doc_id: str, user_id: str = Depends(get_current_user_id))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "getting document") from e
 
 @app.delete("/api/documents/{doc_id}", tags=["Documents"])
-async def delete_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def delete_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.delete_document(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
@@ -321,10 +349,10 @@ async def delete_document(doc_id: str, user_id: str = Depends(get_current_user_i
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "deleting document") from e
 
 @app.post("/api/documents/{doc_id}/summarize", response_model=SummaryResponse, tags=["Documents"])
-async def summarize_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def summarize_document(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.summarize_document(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
@@ -333,10 +361,10 @@ async def summarize_document(doc_id: str, user_id: str = Depends(get_current_use
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "summarizing document") from e
 
 @app.get("/api/documents/{doc_id}/suggested-questions", response_model=SuggestedQuestionsResponse, tags=["Documents"])
-async def suggested_questions(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def suggested_questions(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.suggest_questions(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
@@ -353,10 +381,10 @@ async def suggested_questions(doc_id: str, user_id: str = Depends(get_current_us
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "generating suggested questions") from e
 
 @app.get("/api/documents/{doc_id}/study-notes", tags=["Documents"])
-async def study_notes(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def study_notes(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.generate_study_notes(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
@@ -365,10 +393,10 @@ async def study_notes(doc_id: str, user_id: str = Depends(get_current_user_id)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "generating study notes") from e
 
 @app.get("/api/documents/{doc_id}/tables", tags=["Documents"])
-async def get_tables(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def get_tables(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.get_document_tables(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
@@ -378,10 +406,10 @@ async def get_tables(doc_id: str, user_id: str = Depends(get_current_user_id)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "extracting document tables") from e
 
 @app.post("/api/documents/compare", response_model=CompareResponse, tags=["Documents"])
-async def compare_documents(request: CompareRequest, user_id: str = Depends(get_current_user_id)):
+def compare_documents(request: CompareRequest, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.compare_documents(user_id=user_id, identifier_a=request.document_a, identifier_b=request.document_b)
         if not result["success"]:
@@ -390,10 +418,10 @@ async def compare_documents(request: CompareRequest, user_id: str = Depends(get_
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "comparing documents") from e
 
 @app.post("/api/documents/cross-analysis", tags=["Documents"])
-async def cross_document_analysis(request: CrossDocRequest, user_id: str = Depends(get_current_user_id)):
+def cross_document_analysis(request: CrossDocRequest, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.cross_document_analysis(user_id=user_id, doc_ids=request.doc_ids)
         if not result["success"]:
@@ -402,13 +430,13 @@ async def cross_document_analysis(request: CrossDocRequest, user_id: str = Depen
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "analyzing documents") from e
 
 
 # ── Export ────────────────────────────────────────────────────────────────────
 
 @app.get("/api/documents/{doc_id}/export/summary", tags=["Export"])
-async def export_summary(doc_id: str, format: str = "markdown", user_id: str = Depends(get_current_user_id)):
+def export_summary(doc_id: str, format: str = "markdown", user_id: str = Depends(get_current_user_id)):
     from fastapi.responses import Response
     try:
         result = rag.export_summary(user_id=user_id, doc_id=doc_id, as_pdf=(format == "pdf"))
@@ -422,10 +450,10 @@ async def export_summary(doc_id: str, format: str = "markdown", user_id: str = D
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "exporting document summary") from e
 
 @app.get("/api/export/history", tags=["Export"])
-async def export_history(format: str = "markdown", limit: int = 100, user_id: str = Depends(get_current_user_id)):
+def export_history(format: str = "markdown", limit: int = 100, user_id: str = Depends(get_current_user_id)):
     from fastapi.responses import Response
     try:
         result = rag.export_history(user_id=user_id, limit=limit, as_pdf=(format == "pdf"))
@@ -435,13 +463,13 @@ async def export_history(format: str = "markdown", limit: int = 100, user_id: st
         return Response(content=result["markdown"], media_type="text/markdown",
             headers={"Content-Disposition": "attachment; filename=history.md"})
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "exporting conversation history") from e
 
 
 # ── Versioning ────────────────────────────────────────────────────────────────
 
 @app.get("/api/documents/{doc_id}/versions", tags=["Versioning"])
-async def get_versions(doc_id: str, user_id: str = Depends(get_current_user_id)):
+def get_versions(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         doc = rag.get_document(user_id=user_id, doc_id=doc_id)
         if not doc:
@@ -451,10 +479,10 @@ async def get_versions(doc_id: str, user_id: str = Depends(get_current_user_id))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "listing document versions") from e
 
 @app.get("/api/documents/{doc_id}/versions/compare", tags=["Versioning"])
-async def compare_versions(doc_id: str, v1: int = 1, v2: int = 2, user_id: str = Depends(get_current_user_id)):
+def compare_versions(doc_id: str, v1: int = 1, v2: int = 2, user_id: str = Depends(get_current_user_id)):
     """Compare two specific versions (v1 vs v2) of the document.
 
     400 for invalid version parameters (non-positive or equal versions),
@@ -469,7 +497,7 @@ async def compare_versions(doc_id: str, v1: int = 1, v2: int = 2, user_id: str =
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "comparing document versions") from e
 
 
 # ── Query ─────────────────────────────────────────────────────────────────────
@@ -490,51 +518,50 @@ async def stream_query(question: str, k: int = TOP_K, filter: str | None = None,
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 @app.post("/api/query", response_model=QueryResponse, tags=["Query"])
-async def query_documents(request: QueryRequest, user_id: str = Depends(get_current_user_id)):
+def query_documents(request: QueryRequest, user_id: str = Depends(get_current_user_id)):
     try:
         filter_kwargs = request.filter.model_dump(exclude_none=True) if request.filter else None
         result = rag.query(user_id=user_id, question=request.question, k=request.k, filter_kwargs=filter_kwargs, conversation_id=request.conversation_id)
         return QueryResponse(**result)
     except Exception as e:
-        logger.error(f"Query error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "answering query") from e
 
 
 # ── System ────────────────────────────────────────────────────────────────────
 
 @app.get("/api/analytics", tags=["System"])
-async def get_analytics(user_id: str = Depends(get_current_user_id)):
+def get_analytics(user_id: str = Depends(get_current_user_id)):
     try:
         return rag.get_analytics(user_id=user_id)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "loading analytics") from e
 
 @app.get("/api/stats", response_model=StatsResponse, tags=["System"])
-async def get_statistics(user_id: str = Depends(get_current_user_id)):
+def get_statistics(user_id: str = Depends(get_current_user_id)):
     try:
         return StatsResponse(**rag.get_stats(user_id=user_id))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "loading statistics") from e
 
 
 # ── Collections ───────────────────────────────────────────────────────────────
 
 @app.post("/api/collections", tags=["Collections"])
-async def create_collection(request: CreateCollectionRequest, user_id: str = Depends(get_current_user_id)):
+def create_collection(request: CreateCollectionRequest, user_id: str = Depends(get_current_user_id)):
     try:
         return rag.create_collection(user_id=user_id, name=request.name)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "creating collection") from e
 
 @app.get("/api/collections", tags=["Collections"])
-async def list_collections(user_id: str = Depends(get_current_user_id)):
+def list_collections(user_id: str = Depends(get_current_user_id)):
     try:
         return {"collections": rag.list_collections(user_id=user_id)}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "listing collections") from e
 
 @app.get("/api/collections/{collection_id}", tags=["Collections"])
-async def get_collection(collection_id: str, user_id: str = Depends(get_current_user_id)):
+def get_collection(collection_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.get_collection(user_id=user_id, collection_id=collection_id)
         if result is None:
@@ -543,10 +570,10 @@ async def get_collection(collection_id: str, user_id: str = Depends(get_current_
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "getting collection") from e
 
 @app.patch("/api/collections/{collection_id}", tags=["Collections"])
-async def rename_collection(collection_id: str, request: RenameCollectionRequest, user_id: str = Depends(get_current_user_id)):
+def rename_collection(collection_id: str, request: RenameCollectionRequest, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.rename_collection(user_id=user_id, collection_id=collection_id, new_name=request.name)
         if not result["success"]:
@@ -555,10 +582,10 @@ async def rename_collection(collection_id: str, request: RenameCollectionRequest
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "renaming collection") from e
 
 @app.delete("/api/collections/{collection_id}", tags=["Collections"])
-async def delete_collection(collection_id: str, user_id: str = Depends(get_current_user_id)):
+def delete_collection(collection_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.delete_collection(user_id=user_id, collection_id=collection_id)
         if not result["success"]:
@@ -567,21 +594,21 @@ async def delete_collection(collection_id: str, user_id: str = Depends(get_curre
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "deleting collection") from e
 
 
 # ── Conversations ─────────────────────────────────────────────────────────────
 
 @app.get("/api/conversations", tags=["Conversations"])
-async def get_conversations(limit: int = Query(default=100, ge=1, le=1000), user_id: str = Depends(get_current_user_id)):
+def get_conversations(limit: int = Query(default=100, ge=1, le=1000), user_id: str = Depends(get_current_user_id)):
     try:
         history = rag.history.get_history(user_id=user_id, limit=limit)
         return {"conversations": history, "count": len(history)}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "loading conversations") from e
 
 @app.delete("/api/conversations/{entry_id}", tags=["Conversations"])
-async def delete_conversation(entry_id: str, user_id: str = Depends(get_current_user_id)):
+def delete_conversation(entry_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         ok = rag.history.delete_entry(entry_id, user_id=user_id)
         if not ok:
@@ -590,7 +617,7 @@ async def delete_conversation(entry_id: str, user_id: str = Depends(get_current_
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "deleting conversation") from e
 
 @app.patch("/api/conversations/{entry_id}/title", tags=["Conversations"])
 async def rename_conversation(entry_id: str, request: Request, user_id: str = Depends(get_current_user_id)):
@@ -599,22 +626,27 @@ async def rename_conversation(entry_id: str, request: Request, user_id: str = De
         new_title = body.get("title", "").strip()
         if not new_title:
             raise HTTPException(status_code=422, detail="Title cannot be empty.")
-        ok = rag.history.rename_conversation(entry_id=entry_id, new_title=new_title, user_id=user_id)
+        ok = await asyncio.to_thread(
+            rag.history.rename_conversation,
+            entry_id=entry_id,
+            new_title=new_title,
+            user_id=user_id,
+        )
         if not ok:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         return {"success": True, "title": new_title}
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "renaming conversation") from e
 
 @app.post("/api/conversations/clear", tags=["Conversations"])
-async def clear_conversations(user_id: str = Depends(get_current_user_id)):
+def clear_conversations(user_id: str = Depends(get_current_user_id)):
     try:
         rag.history.clear_history(user_id=user_id)
         return {"success": True}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise _internal_error(e, "clearing conversations") from e
 
 
 if __name__ == "__main__":
