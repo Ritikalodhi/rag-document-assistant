@@ -1,6 +1,36 @@
 import src.llm as llm_module
 
 
+def test_audit_and_normalize_answer_is_noop_for_learning_rate_value():
+    answer = "**Learning Rate:** 0.001 with a cosine schedule"
+
+    assert llm_module.LLMManager.audit_and_normalize_answer(
+        "What is the learning rate?", answer, ""
+    ) == answer
+
+
+def test_audit_and_normalize_answer_is_noop_for_multiline_answer():
+    answer = "Summary\n- First supported point\n- Second supported point"
+
+    assert llm_module.LLMManager.audit_and_normalize_answer(
+        "Summarize the document", answer, "context"
+    ) == answer
+
+
+def test_both_prompt_templates_include_derivation_rule_and_context_delimiters():
+    derivation_rule = (
+        "Simple derivations from explicitly stated numbers are allowed "
+        "(e.g. '30 frames, each a 63-dimensional vector' gives an input shape "
+        "of (30, 63)). Label them 'Derived:' and show the source numbers. "
+        "Never derive anything that needs outside knowledge or assumptions."
+    )
+
+    for template in (llm_module._QA_TEMPLATE, llm_module._MEMORY_QA_TEMPLATE):
+        assert derivation_rule in template.template
+        assert "<retrieved_context>" in template.template
+        assert "</retrieved_context>" in template.template
+
+
 class FakeResponse:
     content = "fallback answer"
 
@@ -96,6 +126,36 @@ def test_quota_exhaustion_moves_to_next_fallback_model():
     assert fallback.calls == 1
 
 
+def test_not_found_error_skips_retries_and_uses_fallback(monkeypatch):
+    class NotFoundError(RuntimeError):
+        status_code = 404
+
+    primary = CountingLLM([NotFoundError("model not found")])
+    fallback = CountingLLM()
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    assert manager._invoke("question") == "fallback answer"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert sleeps == []
+
+
+def test_permission_error_is_not_retried(monkeypatch):
+    class PermissionError(RuntimeError):
+        status_code = 401
+
+    primary = CountingLLM([PermissionError("permission denied")])
+    manager = _make_manager(primary, max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    assert manager._invoke_with_retry(primary, "question") is None
+    assert primary.calls == 1
+    assert sleeps == []
+
+
 def test_transient_failure_keeps_existing_retry_behavior(monkeypatch):
     primary = CountingLLM([RuntimeError("503 service unavailable")])
     manager = _make_manager(primary, max_retries=3)
@@ -105,6 +165,17 @@ def test_transient_failure_keeps_existing_retry_behavior(monkeypatch):
     assert manager._invoke_with_retry(primary, "question") == "fallback answer"
     assert primary.calls == 2
     assert sleeps == [1.0]
+
+
+def test_transient_timeout_uses_all_configured_attempts(monkeypatch):
+    primary = CountingLLM([TimeoutError("request timed out") for _ in range(3)])
+    manager = _make_manager(primary, max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    assert manager._invoke_with_retry(primary, "question") is None
+    assert primary.calls == 3
+    assert sleeps == [1.0, 2.0]
 
 
 def test_all_quota_exhausted_models_keep_final_error_behavior():

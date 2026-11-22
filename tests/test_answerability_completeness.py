@@ -193,8 +193,8 @@ def test_minor_incompleteness_does_not_force_low_confidence():
     assert result["grade"] in ("A", "B")
 
 
-def test_llm_manager_audit_and_normalize_answer_generic():
-    """7. Deterministic auditing transforms schedule substitution to explicit absence."""
+def test_llm_manager_audit_and_normalize_answer_is_noop():
+    """The compatibility hook preserves answers exactly as generated."""
     from src.llm import LLMManager
     q1 = "What optimizer, learning rate, batch size, dropout, and warmup steps were used?"
     raw_a1 = (
@@ -206,9 +206,7 @@ def test_llm_manager_audit_and_normalize_answer_generic():
     )
     ctx = "We trained with Adam optimizer. We used warmup_steps = 4000."
     norm1 = LLMManager.audit_and_normalize_answer(q1, raw_a1, ctx)
-    assert "The exact numeric learning-rate value is not explicitly provided" in norm1
-    assert "inverse square root learning-rate schedule" in norm1
-    assert "**Optimizer:** Adam optimizer" in norm1
+    assert norm1 == raw_a1
 
     q2 = "What optimizer learning rate was used during Transformer training?"
     raw_a2 = (
@@ -216,5 +214,5 @@ def test_llm_manager_audit_and_normalize_answer_generic():
         "**Learning Rate:** Inverse square root learning rate schedule"
     )
     norm2 = LLMManager.audit_and_normalize_answer(q2, raw_a2, ctx)
-    assert "The exact numeric learning-rate value is not explicitly provided" in norm2
+    assert norm2 == raw_a2
 

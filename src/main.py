@@ -372,7 +372,8 @@ async def get_tables(doc_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         result = rag.get_document_tables(user_id=user_id, doc_id=doc_id)
         if not result["success"]:
-            raise HTTPException(status_code=400, detail=result["error"])
+            status_code = 404 if "source pdf is unavailable" in result["error"].lower() else 400
+            raise HTTPException(status_code=status_code, detail=result["error"])
         return result
     except HTTPException:
         raise

@@ -189,11 +189,8 @@ class VectorRetriever:
 
         table_query = (
             f"{query}\n"
-            "TABLE COLUMNS ROW "
-            "Paper Title Ref Year Category Algorithm Dataset Results Drawbacks "
-            "Metric Value Version Purpose "
-            "Braj Input Reference Hindi Model Output BLEU Similarity "
-            "Training Set Validation Set Test Set"
+            "TABLE COLUMNS ROW header value metric result dataset algorithm "
+            "method version year purpose"
         )
 
         candidates = self.retrieve_with_scores(

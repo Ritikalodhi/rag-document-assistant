@@ -67,4 +67,5 @@ def test_get_document_tables_missing_file(tmp_path):
 
     res = rag.get_document_tables(user_id=user_id, doc_id=doc_id)
     assert res["success"] is False
-    assert "not found" in res["error"]
+    assert "unavailable" in res["error"]
+    assert str(tmp_path) not in res["error"]

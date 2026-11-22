@@ -95,10 +95,10 @@ class BackgroundWorker:
             logger.exception(f"Background worker failed for job {job_id}")
             self._handle_failure(job_id, str(exc))
         finally:
-            # Only clean up the source file once the job is truly done —
-            # a job re-queued for retry still needs it.
+            # Failed uploads are not documents; keep successful source files
+            # available until the user explicitly deletes the document.
             job = self.job_store.get_job(job_id)
-            if job and job.get("status") in ("completed", "failed") and file_path.exists():
+            if job and job.get("status") == "failed":
                 file_path.unlink(missing_ok=True)
 
     def _handle_failure(self, job_id: str, error: str) -> None:

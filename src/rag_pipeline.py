@@ -5,7 +5,11 @@ from pathlib import Path
 from langchain_core.documents import Document
 from src.document_processor import DocumentProcessor
 from src.retriever import VectorRetriever
-from src.llm import LLMManager
+from src.llm import (
+    LLMManager,
+    STREAM_ALL_MODELS_FAILED_MESSAGE,
+    STREAM_INTERRUPTED_MESSAGE,
+)
 from src.history import ConversationManager
 from src.summarizer import DocumentSummarizer
 from src.comparator import DocumentComparator
@@ -26,6 +30,27 @@ from src.config import (
 )
 import os
 from loguru import logger
+
+QUERY_REWRITE_BYPASS_PATTERN = re.compile(
+    r"\b(?:algorithm|model|dataset|accuracy|method)", re.IGNORECASE
+)
+_ARCHITECTURE_QUERY_SIGNALS = (
+    "encoder layer", "encoder layers", "decoder layer", "decoder layers",
+    "attention head", "attention heads", "number of layers",
+    "number of heads", "stacked layers", "self-attention",
+    "feed-forward", "hidden dimension", "inner dimension",
+    "positional encoding", "dropout", "optimizer", "learning rate",
+    "warmup steps", "beta1", "beta2", "label smoothing",
+    "convolutional", "kernel size", "hidden size", "hidden units",
+    "number of units", "units per layer", "dense layer",
+    "activation function", "batch size", "number of epochs",
+    "embedding dimension", "input shape", "output shape",
+    "number of classes",
+)
+_ARCHITECTURE_QUERY_SHORT_TOKEN_PATTERN = re.compile(
+    r"\b(?:lstm|gru|rnn|cnn|stride|padding|pooling|epochs)\b",
+    re.IGNORECASE,
+)
 
 
 class RAGPipeline:
@@ -247,9 +272,7 @@ class RAGPipeline:
         if len(words) >= 8:
             return cleaned
 
-        domain_signals = ["ISL", "ASL", "gesture", "sign", "vocabulary", "class",
-                        "algorithm", "model", "dataset", "accuracy", "method"]
-        if any(sig.lower() in cleaned.lower() for sig in domain_signals):
+        if QUERY_REWRITE_BYPASS_PATTERN.search(cleaned):
             return cleaned
 
         try:
@@ -451,7 +474,7 @@ class RAGPipeline:
             elif section == "results":
                 queries.extend([
                     "results evaluation performance",
-                    "accuracy metrics BLEU METEOR F1",
+                    "evaluation results metrics accuracy precision recall F1 performance",
                     "benchmark comparison results",
                 ])
             elif section == "model":
@@ -499,6 +522,15 @@ class RAGPipeline:
                 queries.append(section)
         return queries
 
+    @staticmethod
+    def _architecture_subqueries(rewritten_query: str) -> list[str]:
+        """Build generic architecture and training-setting retrieval queries."""
+        return [
+            rewritten_query,
+            f"{rewritten_query} model design and configuration",
+            f"{rewritten_query} hyperparameters and training settings",
+        ]
+
     def _retrieve(self, rewritten_query: str, k: int, filter: dict | None = None):
         """Retrieve relevant evidence using the appropriate retrieval path.
 
@@ -527,18 +559,10 @@ class RAGPipeline:
             and not is_multi_section
         )
 
-        # Architecture-detail questions (encoder/decoder layers, attention
-        # heads, dropout, optimizer, etc.) frequently miss the "Model Design
-        # and Configuration" section because that section is prose-dense and
-        # the specific numbers can be outranked by other prose chunks. Boost
-        # retrieval with targeted sub-queries so that section is guaranteed
-        # to surface.
+        # Architecture-detail questions can benefit from generic queries that
+        # also target design, configuration, and training settings.
         if self._is_architecture_detail_query(rewritten_query) and not is_table:
-            architecture_queries = [
-            rewritten_query,
-            "model design and configuration encoder decoder architecture",
-            "Transformer model layers attention heads feed-forward hyperparameters",
-        ]
+            architecture_queries = self._architecture_subqueries(rewritten_query)
             merged_results: list[tuple] = []
             seen_hashes: set[str] = set()
             if self._trace_enabled():
@@ -787,9 +811,8 @@ class RAGPipeline:
     def _is_table_query(question: str) -> bool:
         """Return True when the question should use table retrieval.
 
-        Tables are needed for more than explicit comparisons. Academic PDFs
-        often store expected/benchmark ranges only inside a table, so queries
-        such as ``What is the BLEU and METEOR range for fine-tuned IndicTrans?``
+        Tables are needed for more than explicit comparisons. Documents can
+        store expected/benchmark ranges only inside a table, so range questions
         must also be routed to the table retriever.
 
         Direct actual-result questions are intentionally left to the exact-fact
@@ -821,9 +844,6 @@ class RAGPipeline:
         # A direct request for a metric range should come from the benchmark
         # table rather than the final measured-results section.
         range_signals = (
-            "bleu range",
-            "meteor range",
-            "f1 range",
             "score range",
             "score ranges",
             "range for",
@@ -832,21 +852,6 @@ class RAGPipeline:
             "ranges of",
         )
         if any(signal in q for signal in range_signals):
-            return True
-
-        # If two or more named models occur, treat the question as a table
-        # comparison even when the word 'compare' is omitted.
-        model_signals = (
-            "rule-based",
-            "rule based",
-            "seq2seq",
-            "seq2seq with attention",
-            "proposed transformer",
-            "indictrans",
-            "fine-tuned indictrans",
-        )
-        model_hits = sum(1 for signal in model_signals if signal in q)
-        if model_hits >= 2:
             return True
 
         # Literature-survey table (paper title / ref / algorithm / drawbacks).
@@ -869,22 +874,16 @@ class RAGPipeline:
             "validation set",
             "test set",
             "dataset split",
-            "how many pairs",
-            "how many sentence pairs",
-            "number of pairs",
             "dataset size",
         )
         if any(signal in q for signal in dataset_signals):
             return True
 
-        # Example translation table.
+        # Explicit example table.
         example_signals = (
             "example 1",
             "example 2",
-            "braj input",
-            "reference hindi",
             "model output",
-            "bleu similarity",
         )
         if any(signal in q for signal in example_signals):
             return True
@@ -908,27 +907,21 @@ class RAGPipeline:
         # row/column lookup even without an explicit "table" keyword.
         column_terms = (
             "algorithm", "dataset", "results", "drawbacks", "purpose",
-            "version", "reference hindi", "model output",
+            "version", "model output",
         )
         matched_columns = sum(1 for term in column_terms if term in q)
         return matched_columns >= 2
 
     # ── DEBUG / TRACE (temporary) ─────────────────────────────────────────────
-    # Set RAG_DEBUG_TRACE=0 to silence. Logs every stage of retrieval for the
+    # Trace is off by default; set RAG_DEBUG_TRACE=1 to enable logs for the
     # exact query being traced so we can see WHERE a chunk is lost:
     # never retrieved / ranked low / deduped / section-filtered / dropped in
     # assembly / present-but-ignored by the LLM.
-    _DEBUG_TRACE = os.getenv("RAG_DEBUG_TRACE", "1").lower() in ("1", "true", "yes")
-    _TRACE_TOKENS = ("6", "8", "attention", "encoder")
+    _DEBUG_TRACE = os.getenv("RAG_DEBUG_TRACE", "0").lower() in ("1", "true", "yes")
 
     @classmethod
     def _trace_enabled(cls) -> bool:
         return cls._DEBUG_TRACE
-
-    @classmethod
-    def _chunk_flags(cls, text: str) -> str:
-        t = text.lower()
-        return ",".join(tok for tok in cls._TRACE_TOKENS if tok in t) or "none"
 
     @classmethod
     def _debug_log_chunk(cls, tag: str, doc, score, rerank_score=None) -> None:
@@ -941,7 +934,7 @@ class RAGPipeline:
         rr = f" rerank={rerank_score}" if rerank_score is not None else ""
         logger.info(
             "[TRACE:{tag}] score={score}{rr} | page={page} | section={sec!r} | "
-            "subsection={sub!r} | content_type={ct!r} | flags(6/8/attention/encoder)={flags}\n"
+            "subsection={sub!r} | content_type={ct!r}\n"
             "  preview={preview!r}",
             tag=tag,
             score=score,
@@ -950,7 +943,6 @@ class RAGPipeline:
             sec=meta.get("section_title"),
             sub=meta.get("subsection_title"),
             ct=meta.get("content_type"),
-            flags=cls._chunk_flags(doc.page_content),
             preview=doc.page_content[:500],
         )
 
@@ -969,34 +961,51 @@ class RAGPipeline:
         during normal retrieval.
         """
         q = question.lower()
-        signals = (
-            "encoder layer", "encoder layers", "decoder layer", "decoder layers",
-            "attention head", "attention heads", "number of layers",
-            "number of heads", "stacked layers", "self-attention",
-            "feed-forward", "hidden dimension", "inner dimension",
-            "positional encoding", "dropout", "optimizer", "learning rate",
-            "warmup steps", "beta1", "beta2", "label smoothing",
+        return (
+            any(signal in q for signal in _ARCHITECTURE_QUERY_SIGNALS)
+            or bool(_ARCHITECTURE_QUERY_SHORT_TOKEN_PATTERN.search(q))
         )
-        return any(signal in q for signal in signals)
 
     @staticmethod
     def _is_exact_fact_query(question: str) -> bool:
         """Return True for questions that need exact numeric/table evidence.
 
         These queries should not depend solely on semantic similarity because
-        a paper may contain both an expected range and the final measured value.
+        a document may contain both estimates and final measured values.
         """
         q = question.lower()
         fact_terms = (
-            "bleu", "meteor", "f1", "accuracy", "precision", "recall",
-            "score", "metric", "metrics", "human evaluation",
-            "translation time", "latency", "result", "results",
+            "accuracy", "precision", "recall", "score", "rate", "speed",
+            "fps", "latency", "time", "duration", "size", "count", "total",
+            "percentage", "error", "loss", "cost", "price", "revenue",
+            "amount", "average", "mean", "median", "evaluation", "calories",
         )
         question_terms = (
             "what", "which", "how much", "how many", "value", "score",
             "reported", "achieved", "obtained", "performance",
         )
         return any(t in q for t in fact_terms) and any(t in q for t in question_terms)
+
+    @staticmethod
+    def _exact_fact_terms(question: str) -> list[str]:
+        """Extract distinct measurement-related content tokens from a question."""
+        stopwords = AnswerConfidenceScorer._STOPWORDS
+        generic_ask_words = {
+            "what", "which", "how", "many", "much", "value", "values",
+            "reported", "achieved", "obtained", "result", "results",
+            "performance", "number", "report",
+        }
+        terms = []
+        seen = set()
+        for token in re.findall(r"[a-z0-9]+", question.lower()):
+            if token in stopwords or token in generic_ask_words:
+                continue
+            if len(token) < 3 and not any(char.isdigit() for char in token):
+                continue
+            if token not in seen:
+                seen.add(token)
+                terms.append(token)
+        return terms
 
     def _exact_fact_evidence(
         self,
@@ -1045,31 +1054,15 @@ class RAGPipeline:
                     docs.append(doc)
 
         # Determine which facts the question actually asks for.
-        q = question.lower()
-        wanted = []
-        if "bleu" in q:
-            wanted.append("bleu")
-        if "meteor" in q:
-            wanted.append("meteor")
-        if "f1" in q:
-            wanted.append("f1")
-        if "accuracy" in q:
-            wanted.append("accuracy")
-        if "precision" in q:
-            wanted.append("precision")
-        if "recall" in q:
-            wanted.append("recall")
-        if "human evaluation" in q:
-            wanted.append("human evaluation")
-        if "translation time" in q or "latency" in q:
-            wanted.append("translation time")
-
+        wanted = self._exact_fact_terms(question)
         if not wanted:
             return []
 
         evidence = []
 
         for stored in docs:
+            if len(evidence) >= 6:
+                break
             text = stored.get("full_text", "") or ""
             if not text.strip():
                 continue
@@ -1105,8 +1098,9 @@ class RAGPipeline:
                 ]
                 window_text = "\n".join(window)
 
-                if any(metric in window_text.lower() for metric in wanted):
-                    hits.append((0, window_text))
+                matched_terms = sum(1 for term in wanted if term in window_text.lower())
+                if matched_terms:
+                    hits.append((window_text, 0, matched_terms))
 
             # ---------------------------------------------------------
             # B. Capture metric/value rows even when PDF extraction
@@ -1115,7 +1109,8 @@ class RAGPipeline:
             for i, line in enumerate(lines):
                 low = line.lower()
 
-                if not any(metric in low for metric in wanted):
+                matched_terms = sum(1 for term in wanted if term in low)
+                if not matched_terms:
                     continue
 
                 window = lines[
@@ -1129,7 +1124,10 @@ class RAGPipeline:
                     r"(?!\w)",
                     window_text,
                 ):
-                    hits.append((1, window_text))
+                    window_matches = sum(
+                        1 for term in wanted if term in window_text.lower()
+                    )
+                    hits.append((window_text, 1, window_matches))
 
             # ---------------------------------------------------------
             # C. Handle pipe-separated/table rows.
@@ -1141,17 +1139,18 @@ class RAGPipeline:
                     and "|" in line
                     and re.search(r"\d", line)
                 ):
-                    hits.append((1, line))
+                    matched_terms = sum(1 for term in wanted if term in low)
+                    hits.append((line, 1, matched_terms))
 
             if not hits:
                 continue
 
             # Deduplicate while prioritizing overall/final table evidence.
-            hits.sort(key=lambda item: item[0])
+            hits.sort(key=lambda item: (-item[2], item[1]))
             unique_hits = []
             seen = set()
 
-            for _, hit in hits:
+            for hit, _, _ in hits:
                 key = re.sub(r"\s+", " ", hit).strip().lower()
                 if key in seen:
                     continue
@@ -1197,6 +1196,8 @@ class RAGPipeline:
         "encoder", "decoder", "attention head", "self-attention",
         "stacked layers", "feed-forward", "hidden dimension",
         "model design and configuration", "positional encoding",
+        "lstm", "gru", "convolution", "kernel", "dense layer",
+        "hidden units", "dropout", "activation", "softmax", "input shape",
     )
 
     @classmethod
@@ -1517,6 +1518,18 @@ class RAGPipeline:
             yield "data: " + _json.dumps({"type": "token", "content": token}) + "\n\n"
 
         raw_answer = "".join(full_answer)
+        if (
+            STREAM_INTERRUPTED_MESSAGE in raw_answer
+            or STREAM_ALL_MODELS_FAILED_MESSAGE in raw_answer
+        ):
+            # Stream failure notices to the client as tokens, but don't treat
+            # them as generated answers for scoring or conversation memory.
+            yield "data: " + _json.dumps({
+                "type": "done",
+                "conversation_id": conversation_id,
+            }) + "\n\n"
+            return
+
         answer = self.llm_manager.audit_and_normalize_answer(question, raw_answer, context_str)
         confidence_score = self.confidence_scorer.score(
             question=question,
@@ -1983,7 +1996,7 @@ class RAGPipeline:
         if not file_path.lower().endswith(".pdf"):
             return {"success": False, "error": "Table extraction only supported for PDFs."}
         if not os.path.exists(file_path):
-            return {"success": False, "error": f"Source PDF file not found at {file_path}"}
+            return {"success": False, "error": "Source PDF is unavailable. Please re-upload the document."}
         try:
             tables = extract_tables(file_path)
             return {"success": True, "filename": doc["filename"], "tables": tables, "count": len(tables)}

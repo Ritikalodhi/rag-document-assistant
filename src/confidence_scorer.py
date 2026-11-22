@@ -25,9 +25,9 @@ _COMPLETENESS_TEMPLATE = PromptTemplate(
 
 Evaluate the answer against these criteria:
 1. PART COVERAGE: Identify every distinct piece of information the question
-   requests (a question may ask for several things, e.g. "What model is used,
-   how many encoder layers does it have, and how many attention heads?"
-   requests three facts). Each requested part must be addressed.
+   requests (a question may ask for several things, e.g. "What dataset is used,
+   how many samples does it contain, and how is it split?" requests three
+   facts). Each requested part must be addressed.
 2. DIRECTNESS: The answer must directly answer the question, not merely
    discuss related material. Answers that are longer are NOT better.
 3. SUPPORT: The answer must avoid claims that go beyond what a reasonable

@@ -1,6 +1,6 @@
 """Test background worker retry logic and event-loop offloading.
 
-2.1: Retries preserve the source file (don't delete in finally).
+2.1: Successful ingestion preserves the source file for document features.
 2.2: add_document is offloaded to a thread via asyncio.to_thread.
 """
 
@@ -11,6 +11,7 @@ import pytest
 
 from src.background_worker import BackgroundWorker
 from src.async_jobs import AsyncJobStore
+from src.rag_pipeline import RAGPipeline
 
 
 @pytest.fixture
@@ -55,8 +56,8 @@ async def test_retry_does_not_delete_file(worker, tmp_path):
 
         # Third attempt — succeeds
         await bw._process_next_job()
-        # File should now be gone (completed)
-        assert not file_path.exists(), "File should be deleted after successful completion"
+        # Successful uploads retain the source until document deletion.
+        assert file_path.exists(), "File should remain available after successful ingestion"
 
 
 @pytest.mark.asyncio
@@ -112,3 +113,38 @@ async def test_file_deleted_on_failure_terminal(worker, tmp_path):
     job = job_store.get_job(job_id)
     assert job["status"] == "failed"
     assert not file_path.exists(), "File should be deleted after permanent failure"
+
+
+@pytest.mark.asyncio
+async def test_successful_async_ingestion_keeps_source_for_table_extraction(monkeypatch, tmp_path):
+    rag = RAGPipeline()
+    source = tmp_path / "report.pdf"
+    source.write_bytes(b"pdf bytes")
+
+    def ingest(user_id, file_path, collection_id=None):
+        doc_id = rag.doc_store.add(
+            user_id=user_id,
+            filename=Path(file_path).name,
+            file_path=file_path,
+            full_text="document text",
+            chunk_count=1,
+        )
+        return {"success": True, "doc_id": doc_id}
+
+    rag.add_document = ingest
+    jobs = AsyncJobStore()
+    worker = BackgroundWorker(rag, jobs)
+    jobs.create_job(user_id="user", filename=source.name)
+    monkeypatch.setattr("src.background_worker.DOCUMENT_DIR", tmp_path)
+    monkeypatch.setattr("src.rag_pipeline.extract_tables", lambda path: [{"headers": ["A"]}])
+
+    await worker._process_next_job()
+
+    assert source.exists()
+    # The completed job result carries the document id for the table lookup.
+    completed = next(iter(jobs._memory.values()))
+    assert completed["status"] == "completed"
+    assert completed["result"]["doc_id"]
+    tables = rag.get_document_tables("user", completed["result"]["doc_id"])
+    assert tables["success"] is True
+    assert tables["count"] == 1
