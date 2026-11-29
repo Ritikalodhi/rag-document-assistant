@@ -251,6 +251,9 @@ npm run preview  # preview the production build locally
 
 ## Run with Docker
 
+> Before running `docker compose up`, copy `.env.example` to `.env` and set `POSTGRES_PASSWORD`.
+> PostgreSQL is provisioned in docker-compose but is not used by the application at runtime yet; data is stored in SQLite, JSON files, Chroma and BM25.
+
 ```bash
 docker-compose up --build
 ```
