@@ -75,7 +75,7 @@ def make_pipeline(tokens):
         }
     ]
     pipe._assemble_context = lambda docs: "evidence"
-    pipe._get_retrieval_mode_display = lambda: "hybrid (dense + bm25)"
+    pipe._get_retrieval_mode_display = lambda user_id=None: "hybrid"
     pipe.generate_conversation_title = lambda question, answer: "Question title"
     return pipe
 

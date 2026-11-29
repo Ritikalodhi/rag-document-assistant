@@ -23,6 +23,18 @@ class StubRetriever:
     def get_user_chunk_counts(self, user_id: str) -> dict:
         return self.per_user.get(user_id, {"chroma_chunks": 0, "bm25_chunks": 0})
 
+    def get_user_retrieval_mode(self, user_id: str) -> str:
+        counts = self.get_user_chunk_counts(user_id)
+        has_dense = counts["chroma_chunks"] > 0
+        has_sparse = counts["bm25_chunks"] > 0
+        if has_dense and has_sparse:
+            return "hybrid"
+        if has_dense:
+            return "dense only"
+        if has_sparse:
+            return "BM25 only"
+        return "unknown"
+
 
 class StubLLMManager:
     provider = "gemini"
@@ -72,6 +84,38 @@ def test_most_queried_document_uses_message_context():
     analytics = pipe.get_analytics("user_a")
 
     assert analytics["most_queried_document"] == "doc1.pdf"
+
+
+def test_most_queried_document_counts_each_source_once_per_answer():
+    pipe = make_pipeline()
+    first = pipe.history.add_entry(
+        "user_a",
+        "Question with multiple sources?",
+        "Answer.",
+        context=[
+            {"source": "/files/a.pdf"},
+            {"source": "/files/a.pdf"},
+            {"source": "/files/a.pdf"},
+            {"source": "/files/b.pdf"},
+        ],
+    )
+    pipe.history.add_entry(
+        "user_a", "Another question?", "Answer.",
+        context=[{"source": "/files/b.pdf"}],
+        conversation_id=first["id"],
+    )
+
+    analytics = pipe.get_analytics("user_a")
+
+    assert analytics["most_queried_document"] == "b.pdf"
+
+
+def test_analytics_retrieval_mode_uses_user_index_availability():
+    pipe = make_pipeline({"user_a": {"chroma_chunks": 2, "bm25_chunks": 0}})
+
+    analytics = pipe.get_analytics("user_a")
+
+    assert analytics["retrieval_mode"] == "dense only"
 
 
 def test_messages_without_context_do_not_create_a_most_queried_document():

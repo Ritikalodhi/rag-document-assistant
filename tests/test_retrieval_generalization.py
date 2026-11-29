@@ -276,7 +276,7 @@ def test_multi_part_query_keeps_detailed_procedure_section():
         pipeline.confidence_scorer = type(
             "Scorer", (), {"score": lambda self, **kwargs: {"composite_score": 90.0}}
         )()
-        pipeline._get_retrieval_mode_display = lambda: "synthetic"
+        pipeline._get_retrieval_mode_display = lambda user_id=None: "synthetic"
         result = pipeline.query(user_id="synthetic-user", question=question)
         return result["context"]
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from loguru import logger
 
 from src.async_jobs import AsyncJobStore
-from src.rag_pipeline import RAGPipeline
+from src.rag_pipeline import EMPTY_DOCUMENT_MESSAGE, EmptyDocumentError, RAGPipeline
 from src.config import DOCUMENT_DIR
 
 # Max retries for transient failures
@@ -91,6 +91,9 @@ class BackgroundWorker:
                 self._retries.pop(job_id, None)
             else:
                 self._handle_failure(job_id, result.get("error", "processing failed"))
+        except EmptyDocumentError:
+            logger.info("Upload job %s contains no extractable text", job_id)
+            self.job_store.fail_job(job_id, EMPTY_DOCUMENT_MESSAGE)
         except Exception as exc:
             logger.exception(f"Background worker failed for job {job_id}")
             self._handle_failure(job_id, str(exc))

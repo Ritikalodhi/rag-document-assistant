@@ -28,7 +28,7 @@ class VectorRetriever:
         self.persist_dir = persist_dir
         self._bm25_path = Path(config.DATA_DIR) / "bm25_index.pkl"
         self.embeddings = EmbeddingManager()
-        self.last_retrieval_mode = "hybrid"
+        self.last_retrieval_mode = "unknown"
         logger.info(f"Initialized embeddings for provider: {LLM_PROVIDER}")
 
         self.vectorstore = Chroma(
@@ -354,6 +354,27 @@ class VectorRetriever:
             if d.get("metadata", {}).get("user_id") == user_id
         )
         return {"chroma_chunks": chroma_count, "bm25_chunks": bm25_count}
+
+    def get_user_retrieval_mode(self, user_id: str) -> str:
+        """Return the available retrieval backends for one user, or unknown."""
+        try:
+            result = self.vectorstore.get(where={"user_id": user_id}, include=[])
+            has_dense = bool(result.get("ids", []))
+        except Exception as exc:
+            logger.warning("Could not determine dense index state for user: {}", exc)
+            return "unknown"
+
+        has_sparse = any(
+            d.get("metadata", {}).get("user_id") == user_id
+            for d in self._bm25_docs
+        )
+        if has_dense and has_sparse:
+            return "hybrid"
+        if has_dense:
+            return "dense only"
+        if has_sparse:
+            return "BM25 only"
+        return "unknown"
 
     def get_collection_info(self) -> dict:
         try:

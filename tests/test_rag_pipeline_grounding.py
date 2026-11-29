@@ -49,7 +49,7 @@ def make_pipeline(results):
     pipeline.strict_grounding = True
     pipeline.use_reranker = False   # tests use retrieve_with_scores directly
     pipeline.memory_window = 10     # tests have no real history, so this is inert
-    pipeline._get_retrieval_mode_display = lambda: "hybrid (dense + bm25)"
+    pipeline._get_retrieval_mode_display = lambda user_id=None: "hybrid"
     return pipeline
 
 
@@ -83,7 +83,7 @@ def test_query_rewrites_questions_and_records_retrieval_metadata():
     assert retriever.last_query is not None
     assert "conclusion" in retriever.last_query.lower()
     assert "conclusion" in result["retrieval_trace"]["rewritten_query"].lower()
-    assert result["retrieval_trace"]["retrieval_mode"] == "hybrid (dense + bm25)"
+    assert result["retrieval_trace"]["retrieval_mode"] == "hybrid"
 
 
 def test_reranker_combine_allows_cross_encoder_demotion():

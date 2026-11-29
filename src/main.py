@@ -9,10 +9,10 @@ from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from loguru import logger
 
-from src.rag_pipeline import RAGPipeline
+from src.rag_pipeline import EmptyDocumentError, RAGPipeline
 from src.config import DOCUMENT_DIR, SUPPORTED_FILE_TYPES, MAX_FILE_SIZE, LOG_LEVEL, LLM_PROVIDER, ALLOWED_ORIGINS, TOP_K
 from src.auth import auth_router, get_current_user_id
 from src.async_jobs import AsyncJobStore
@@ -153,7 +153,7 @@ class FilterCriteria(BaseModel):
 
 class QueryRequest(BaseModel):
     question: str
-    k: int = TOP_K
+    k: int = Field(default=TOP_K, ge=1, le=30)
     filter: FilterCriteria | None = None
     conversation_id: str | None = None
 
@@ -273,6 +273,8 @@ async def upload_document(file: UploadFile = File(...), collection_id: str | Non
         return await asyncio.to_thread(
             _process_upload, contents, file_path, safe_name, user_id, collection_id
         )
+    except EmptyDocumentError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except HTTPException:
         raise
     except Exception as e:
@@ -503,7 +505,7 @@ def compare_versions(doc_id: str, v1: int = 1, v2: int = 2, user_id: str = Depen
 # ── Query ─────────────────────────────────────────────────────────────────────
 
 @app.get("/api/query/stream", tags=["Query"])
-async def stream_query(question: str, k: int = TOP_K, filter: str | None = None, conversation_id: str | None = None, user_id: str = Depends(get_current_user_id)):
+async def stream_query(question: str, k: int = Query(default=TOP_K, ge=1, le=30), filter: str | None = None, conversation_id: str | None = None, user_id: str = Depends(get_current_user_id)):
     import json
     filter_kwargs = None
     if filter:

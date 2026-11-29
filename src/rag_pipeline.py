@@ -34,6 +34,16 @@ from loguru import logger
 QUERY_REWRITE_BYPASS_PATTERN = re.compile(
     r"\b(?:algorithm|model|dataset|accuracy|method)", re.IGNORECASE
 )
+
+EMPTY_DOCUMENT_MESSAGE = (
+    "No extractable text was found in this file. It may be empty or a scan without readable text."
+)
+
+
+class EmptyDocumentError(ValueError):
+    """Raised when a supported upload contains no non-whitespace text chunks."""
+
+
 _ARCHITECTURE_QUERY_SIGNALS = (
     "encoder layer", "encoder layers", "decoder layer", "decoder layers",
     "attention head", "attention heads", "number of layers",
@@ -106,6 +116,8 @@ class RAGPipeline:
             filename = Path(file_path).name
 
             chunks = self.doc_processor.split_documents(documents)
+            if not any((chunk.page_content or "").strip() for chunk in chunks):
+                raise EmptyDocumentError(EMPTY_DOCUMENT_MESSAGE)
 
             # Tag each chunk with user_id for tenant-scoped retrieval
             for doc in chunks:
@@ -192,6 +204,8 @@ class RAGPipeline:
                     self.retriever.delete_by_source(indexed_source, user_id=user_id)
                 except Exception as rb_err:
                     logger.error(f"Rollback: indexed chunks delete failed: {rb_err}")
+            if isinstance(e, EmptyDocumentError):
+                raise
             return {"success": False, "error": str(e)}
 
     # Sections we can detect and filter to directly.
@@ -298,14 +312,24 @@ class RAGPipeline:
             entry_id=conversation_id, new_title=new_title, user_id=user_id
         )
 
-    def _get_retrieval_mode_display(self) -> str:
-        mode = getattr(self.retriever, "last_retrieval_mode", "hybrid")
+    def _get_retrieval_mode_display(self, user_id: str | None = None) -> str:
+        if user_id is not None:
+            get_mode = getattr(self.retriever, "get_user_retrieval_mode", None)
+            if not callable(get_mode):
+                return "unknown"
+            try:
+                return get_mode(user_id)
+            except Exception:
+                logger.exception("Could not determine user retrieval mode")
+                return "unknown"
+
+        mode = getattr(self.retriever, "last_retrieval_mode", None)
         return {
-            "hybrid": "hybrid (dense + bm25)",
-            "bm25_fallback": "bm25_fallback",
-            "dense_only": "dense_only",
-            "empty": "empty",
-        }.get(mode, mode)
+            "hybrid": "hybrid",
+            "bm25_fallback": "BM25 only",
+            "dense_only": "dense only",
+            "empty": "unknown",
+        }.get(mode, "unknown")
 
     # ── Multi-turn memory ────────────────────────────────────────────────────
 
@@ -1260,8 +1284,10 @@ class RAGPipeline:
         seen, deduped = set(), []
         for doc, score in scored_docs:
             h = self._stable_content_hash(doc.page_content.strip())
-            if h not in seen:
-                seen.add(h)
+            source = str((doc.metadata or {}).get("source") or "")
+            dedup_key = (source, h)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
                 deduped.append((doc, score))
 
         filtered = deduped
@@ -1530,7 +1556,7 @@ class RAGPipeline:
             yield "data: " + _json.dumps({
                 "type": "error", "content": refusal,
                 "confidence_score": confidence_score,
-                "retrieval_mode": "hybrid (dense + bm25)",
+                "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
                 "rewritten_query": rewritten_query,
             }) + "\n\n"
             new_conversation_id = conversation_id
@@ -1584,7 +1610,7 @@ class RAGPipeline:
             # RELEVANCE per chunk, not answer confidence. Do not surface
             # near the word "confidence" in the UI.
             "scores": [c["confidence_percent"] for c in context_list],
-            "retrieval_mode": self._get_retrieval_mode_display(),
+            "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
         }
         new_conversation_id = conversation_id
         try:
@@ -1799,7 +1825,7 @@ class RAGPipeline:
                     # RELEVANCE per chunk, not answer confidence. Do not surface
                     # near the word "confidence" in the UI.
                     "scores": [c["confidence_percent"] for c in context_list],
-                    "retrieval_mode": self._get_retrieval_mode_display(),
+                    "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
                 }
                 try:
                     self.history.add_entry(user_id=user_id, question=question, answer=refusal, context=context_list, conversation_id=conversation_id)
@@ -1833,7 +1859,7 @@ class RAGPipeline:
                 # RELEVANCE per chunk, not answer confidence. Do not surface
                 # near the word "confidence" in the UI.
                 "scores": [c["confidence_percent"] for c in context_list],
-                "retrieval_mode": self._get_retrieval_mode_display(),
+                "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
             }
 
             confidence_score = self.confidence_scorer.score(
@@ -2169,9 +2195,14 @@ class RAGPipeline:
         source_counts: dict[str, int] = {}
 
         def _count_context(entries) -> None:
-            # Context (retrieved sources) lives on individual messages.
+            # Count a source once per assistant message, regardless of how
+            # many chunks from that source were included in the context.
+            seen_sources = set()
             for ctx in entries or []:
                 src = ctx.get("source") or "Unknown"
+                if src in seen_sources:
+                    continue
+                seen_sources.add(src)
                 source_counts[src] = source_counts.get(src, 0) + 1
 
         for conv in conversations:
@@ -2217,7 +2248,7 @@ class RAGPipeline:
             "total_documents": len(docs),
             "total_chunks": counts["chroma_chunks"],
             "bm25_indexed_chunks": counts["bm25_chunks"],
-            "retrieval_mode": "hybrid (dense + BM25)",
+            "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
             "total_queries": total_queries,
             "queries_today": queries_today,
             "total_collections": len(collections),
