@@ -39,6 +39,7 @@ venv.bak/
 .env.test
 .env.local
 .env.*
+!.env.example
 .env.*.local
 
 # =========================
