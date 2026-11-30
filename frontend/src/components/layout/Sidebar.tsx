@@ -309,7 +309,7 @@ export function Sidebar({ docCount, conversationCount, collectionCount }: Sideba
             <>
               <div className="flex-1 min-w-0 text-left">
                 <p className="text-[13.5px] font-semibold text-[rgb(var(--color-text))] truncate leading-tight">
-                  {user?.username ?? 'Ritika'}
+                  {user?.username ?? 'Account'}
                 </p>
                 <p className="text-[11.5px] text-[rgb(var(--color-text-secondary))] truncate leading-tight mt-0.5">
                   Account

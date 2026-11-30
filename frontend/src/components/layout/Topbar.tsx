@@ -100,7 +100,7 @@ export function Topbar({ onMenuToggle }: TopbarProps) {
                 {(user?.username?.slice(0, 1) ?? 'R').toUpperCase()}
               </div>
               <span className="hidden md:inline-block text-[14px] font-semibold text-[rgb(var(--color-text))]">
-                {user?.username ?? 'Ritika'}
+                {user?.username ?? 'Account'}
               </span>
               <svg className="hidden md:block w-4 h-4 text-[rgb(var(--color-text-secondary))]" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
