@@ -101,7 +101,7 @@ rag-document-assistant-main/
 |   |-- package.json
 |   |-- vite.config.ts
 |   `-- tailwind.config.js
-|-- tests/                      # pytest suite (23 test files)
+|-- tests/                      # pytest suite
 |-- scripts/                    # diagnostics and index maintenance tools
 |-- data/                       # Runtime data, generated locally
 |-- requirements.txt
