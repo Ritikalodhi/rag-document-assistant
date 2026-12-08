@@ -1,6 +1,9 @@
 """Main RAG pipeline orchestration."""
 
 import re
+import time
+import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from langchain_core.documents import Document
 from src.document_processor import DocumentProcessor
@@ -25,11 +28,21 @@ from src.exporter import export_markdown, export_pdf
 from src.versioning import DocumentVersionStore
 from src.config import (
     DOCUMENT_DIR, MEMORY_WINDOW, MEMORY_MAX_CHARS,
-    CHUNK_STRATEGY, RERANKER_ENABLED, RERANKER_CANDIDATES, TOP_K,
+    CHUNK_STRATEGY, RERANKER_ENABLED, RERANKER_CANDIDATES,
+    RERANKER_MAX_INPUT_CANDIDATES, TOP_K,
     LLM_MAX_RETRIES, LLM_REQUEST_TIMEOUT, LLM_FALLBACK_MODEL,
 )
 import os
 from loguru import logger
+from src.embeddings import _rag_request_id, _rag_subquery_index
+from src.llm import _rag_request_id as _llm_request_id
+
+_rag_request_started: ContextVar[float | None] = ContextVar("rag_request_started", default=None)
+
+
+def _latency_log(stage: str, duration_ms: float, subquery_index: int | None = None, **fields) -> None:
+    safe_fields = " ".join(f"{key}={value}" for key, value in fields.items())
+    logger.info("rag_latency stage={} request_id={} subquery_index={} duration_ms={:.1f} {}", stage, _rag_request_id.get() or "-", subquery_index if subquery_index is not None else (_rag_subquery_index.get() or "-"), duration_ms, safe_fields)
 
 QUERY_REWRITE_BYPASS_PATTERN = re.compile(
     r"\b(?:algorithm|model|dataset|accuracy|method)", re.IGNORECASE
@@ -91,8 +104,16 @@ class RAGPipeline:
         self.doc_store = DocumentStore()
         self.collection_store = CollectionStore()
         self.version_store = DocumentVersionStore()
-        self.relevance_threshold = float(os.getenv("RELEVANCE_THRESHOLD", "70.0"))
+        # Retrieval scores are ranking signals, not calibrated probabilities.
+        # Keep an explicit user threshold opt-in rather than refusing relevant
+        # evidence by default based on an uncalibrated score.
+        self.relevance_threshold = float(os.getenv("RELEVANCE_THRESHOLD", "0"))
         self.strict_grounding = os.getenv("STRICT_GROUNDING", "true").lower() in ("1", "true", "yes")
+        if self.relevance_threshold > 0:
+            logger.warning(
+                "RELEVANCE_THRESHOLD is retained for trace compatibility but is not "
+                "used as an answer gate because retrieval scores are uncalibrated"
+            )
         self.use_reranker = RERANKER_ENABLED
         self.memory_window = MEMORY_WINDOW
         logger.info("RAG Pipeline ready")
@@ -278,15 +299,19 @@ class RAGPipeline:
 
     def _rewrite_query(self, question: str) -> str:
         """Rewrite vague or casual queries into keyword-rich retrieval queries."""
+        started = time.perf_counter()
         cleaned = question.strip()
         if not cleaned:
+            _latency_log("query_rewrite", (time.perf_counter() - started) * 1000, outcome="empty")
             return cleaned
 
         words = cleaned.split()
         if len(words) >= 8:
+            _latency_log("query_rewrite", (time.perf_counter() - started) * 1000, outcome="skipped_length")
             return cleaned
 
         if QUERY_REWRITE_BYPASS_PATTERN.search(cleaned):
+            _latency_log("query_rewrite", (time.perf_counter() - started) * 1000, outcome="skipped_bypass")
             return cleaned
 
         try:
@@ -300,10 +325,12 @@ class RAGPipeline:
             rewritten = self.llm_manager._invoke(prompt).strip()
             if rewritten and len(rewritten.split()) <= 20:
                 logger.debug(f"Query rewritten: '{cleaned}' → '{rewritten}'")
+                _latency_log("query_rewrite", (time.perf_counter() - started) * 1000, outcome="rewritten")
                 return rewritten
         except Exception as e:
             logger.warning(f"Query rewrite failed, using original: {e}")
 
+        _latency_log("query_rewrite", (time.perf_counter() - started) * 1000, outcome="fallback")
         return cleaned
 
     def rename_conversation(self, user_id: str, conversation_id: str, new_title: str) -> bool:
@@ -440,12 +467,11 @@ class RAGPipeline:
     def _decompose_query(self, question: str, sections: list[str] | None = None) -> list[str]:
         """Split complex questions into sub-queries for broader retrieval.
 
-        Phase 5 improvement: generates 4-8 sub-queries targeting each
-        detected section (and their subsections) rather than a generic 2-4.
-        Returns a list of sub-query strings. Falls back to the original
+        Returns up to four focused sub-queries and falls back to the original
         question on any failure.
         """
         sections = sections or []
+        started = time.perf_counter()
         try:
             section_hint = ""
             if sections:
@@ -455,12 +481,10 @@ class RAGPipeline:
                     + ". "
                 )
             prompt = (
-                "Split the following question into 4-8 specific sub-queries for document retrieval. "
+                "Split the following question into 2-4 non-redundant, focused sub-queries for document retrieval. "
                 "Each sub-query should target a different aspect of the question. "
                 + section_hint +
-                "If the question asks about a section (e.g. methodology), include sub-queries "
-                "for each subsection likely under it (overview, data/preprocessing, model design, "
-                "training, deployment, evaluation, results, metrics). "
+                "Cover only the aspects explicitly requested. "
                 "Do NOT add irrelevant queries not implied by the question. "
                 "Output ONLY a JSON array of strings, nothing else.\n\n"
                 f"Question: {question}\n"
@@ -471,10 +495,15 @@ class RAGPipeline:
             raw = raw.replace("```json", "").replace("```", "").strip()
             queries = json.loads(raw)
             if isinstance(queries, list) and all(isinstance(q, str) for q in queries):
-                logger.debug(f"Decomposed into {len(queries)} sub-queries: {queries}")
-                return queries
+                unique_queries = list(dict.fromkeys(q.strip() for q in queries if q.strip()))
+                unique_queries = unique_queries[:4]
+                if unique_queries:
+                    logger.debug(f"Decomposed into {len(unique_queries)} sub-queries: {unique_queries}")
+                    _latency_log("query_decomposition", (time.perf_counter() - started) * 1000, outcome="success", subquery_count=len(unique_queries))
+                    return unique_queries
         except Exception as e:
             logger.warning(f"Query decomposition failed: {e}")
+        _latency_log("query_decomposition", (time.perf_counter() - started) * 1000, outcome="fallback", subquery_count=1)
         return [question]
 
     def _get_section_queries(self, sections: list[str]) -> list[str]:
@@ -591,8 +620,10 @@ class RAGPipeline:
             seen_hashes: set[str] = set()
             if self._trace_enabled():
                 logger.info("[TRACE:REWRITE] rewritten_query=%r", rewritten_query)
-            for aq in architecture_queries:
+            for query_index, aq in enumerate(architecture_queries, start=1):
                 self._debug_log_query("ARCH_SUB_QUERY", aq)
+                retrieval_started = time.perf_counter()
+                index_token = _rag_subquery_index.set(query_index)
                 try:
                     if self.use_reranker:
                         results = self.retriever.retrieve_reranked(aq, k=5, filter=filter)
@@ -601,6 +632,9 @@ class RAGPipeline:
                 except Exception as exc:
                     logger.warning(f"Architecture-detail retrieval failed for {aq!r}: {exc}")
                     continue
+                finally:
+                    _latency_log("subquery_retrieval", (time.perf_counter() - retrieval_started) * 1000, subquery_index=query_index)
+                    _rag_subquery_index.reset(index_token)
                 for doc, score in results:
                     self._debug_log_chunk(f"ARCH:{aq[:40]}", doc, score)
                     h = hash(doc.page_content.strip())
@@ -638,17 +672,16 @@ class RAGPipeline:
         # -------------------------------------------------------------
         priority_results: list[tuple] = []
         if is_table:
+            table_started = time.perf_counter()
             try:
                 priority_results = self.retriever.retrieve_tables(
                     rewritten_query,
                     k=3,
                     filter=filter,
                 )
-                logger.info(
-                    "Table retrieval returned %d candidate(s)",
-                    len(priority_results),
-                )
+                _latency_log("table_retrieval", (time.perf_counter() - table_started) * 1000, output_count=len(priority_results))
             except Exception as exc:
+                _latency_log("table_retrieval", (time.perf_counter() - table_started) * 1000, status="error", error_type=type(exc).__name__)
                 logger.warning(f"Table retrieval failed: {exc}")
 
         # Table/comparison questions get a dedicated, bounded retrieval path.
@@ -657,6 +690,7 @@ class RAGPipeline:
         # can trigger unnecessary LLM calls.
         if is_table:
             normal_results = []
+            normal_started = time.perf_counter()
             try:
                 if self.use_reranker:
                     normal_results = self.retriever.retrieve_reranked(
@@ -668,26 +702,34 @@ class RAGPipeline:
                     )
             except Exception as exc:
                 logger.warning(f"Supporting retrieval for table query failed: {exc}")
+            finally:
+                _latency_log("table_support_retrieval", (time.perf_counter() - normal_started) * 1000, output_count=len(normal_results))
 
-            return self._merge_priority_results(
+            merge_started = time.perf_counter()
+            merged_results = self._merge_priority_results(
                 priority_results,
                 normal_results,
                 limit=min(max(k, 5), 8),
             )
+            _latency_log("table_candidate_merge", (time.perf_counter() - merge_started) * 1000, table_count=len(priority_results), support_count=len(normal_results), merged_count=len(merged_results))
+            return merged_results
 
-        # Build sub-queries from detected sections + LLM decomposition.
-        sub_queries: list[str] = []
+        # For a broad question with a small section-query set, prefer focused
+        # decomposition instead of appending overlapping generic section queries.
+        section_queries: list[str] = []
         if detected_sections and (is_broad or is_multi_section):
-            sub_queries.extend(self._get_section_queries(detected_sections))
+            section_queries = self._get_section_queries(detected_sections)
 
-        # LLM decomposition is only for genuinely broad non-table questions.
-        if is_broad and not is_multi_section and len(sub_queries) < 4:
+        sub_queries: list[str] = []
+        if is_broad and not is_multi_section and len(section_queries) < 4:
             llm_sub = self._decompose_query(
                 rewritten_query,
                 sections=detected_sections,
             )
             if llm_sub and llm_sub != [rewritten_query]:
                 sub_queries.extend(llm_sub)
+        if not sub_queries:
+            sub_queries.extend(section_queries)
 
         # Deduplicate sub-queries while preserving order.
         seen_q = set()
@@ -723,40 +765,86 @@ class RAGPipeline:
             )
 
         # Multi-query retrieval for broad questions.
-        seen_hashes = set()
-        merged = []
-
-        # Always preserve dedicated table results first.
-        for doc, score in priority_results:
-            h = self._stable_content_hash(doc.page_content.strip())
-            if h not in seen_hashes:
-                seen_hashes.add(h)
-                merged.append((doc, score))
-
-        dedup_queries = dedup_queries[:6]
+        dedup_queries = dedup_queries[:4]
         per_query_k = max(4, RERANKER_CANDIDATES // len(dedup_queries))
+        retrieval_k = max(RERANKER_CANDIDATES, RERANKER_MAX_INPUT_CANDIDATES) if self.use_reranker else per_query_k
+        per_query_candidates: list[list[tuple]] = []
+        candidate_groups: dict[tuple, int] = {}
 
-        for sq in dedup_queries:
-            if self.use_reranker:
-                results = self.retriever.retrieve_reranked(
-                    sq,
-                    k=per_query_k,
-                    filter=filter,
-                )
-            else:
+        for query_index, sq in enumerate(dedup_queries, start=1):
+            retrieval_started = time.perf_counter()
+            index_token = _rag_subquery_index.set(query_index)
+            try:
                 results = self.retriever.retrieve_with_scores(
                     sq,
-                    k=per_query_k,
+                    k=retrieval_k,
                     filter=filter,
                 )
+            finally:
+                _latency_log("subquery_retrieval", (time.perf_counter() - retrieval_started) * 1000, subquery_index=query_index)
+                _rag_subquery_index.reset(index_token)
 
-            for doc, score in results:
-                h = self._stable_content_hash(doc.page_content.strip())
-                if h not in seen_hashes:
-                    seen_hashes.add(h)
-                    merged.append((doc, score))
+            if self.use_reranker:
+                results = results[:max(0, RERANKER_MAX_INPUT_CANDIDATES)]
+            else:
+                results = results[:max(per_query_k, 1) * 6]
+            per_query_candidates.append(results)
+            for doc, _ in results:
+                candidate_groups.setdefault(self._document_identity(doc), query_index - 1)
 
-        return merged[:RERANKER_CANDIDATES * 2]
+        # Interleave candidates from each focused query before the single
+        # cross-encoder pass. This keeps complementary aspects from being
+        # crowded out by the first sub-query while respecting the hard cap.
+        candidate_limit = (
+            max(0, RERANKER_MAX_INPUT_CANDIDATES)
+            if self.use_reranker
+            else max(0, RERANKER_CANDIDATES * 2)
+        )
+        if candidate_limit == 0:
+            return []
+
+        selected_candidates: list[tuple] = []
+        selected_keys: set[tuple] = set()
+        max_rank = max((len(results) for results in per_query_candidates), default=0)
+        for rank in range(max_rank):
+            for results in per_query_candidates:
+                if rank >= len(results):
+                    continue
+                candidate = results[rank]
+                key = self._document_identity(candidate[0])
+                if key in selected_keys:
+                    continue
+                selected_keys.add(key)
+                selected_candidates.append(candidate)
+                if len(selected_candidates) >= candidate_limit:
+                    break
+            if len(selected_candidates) >= candidate_limit:
+                break
+
+        if self.use_reranker and selected_candidates:
+            ranked_candidates = self.retriever.rerank_candidates(
+                rewritten_query,
+                selected_candidates,
+                top_k=None,
+            )
+        else:
+            ranked_candidates = selected_candidates
+
+        # Keep the rerank order within each query's group, then interleave
+        # those groups so final context selection retains distinct evidence.
+        grouped_results: list[list[tuple]] = [[] for _ in dedup_queries]
+        for candidate in ranked_candidates:
+            group_index = candidate_groups.get(self._document_identity(candidate[0]), 0)
+            grouped_results[group_index].append(candidate)
+
+        merged = []
+        max_rank = max((len(results) for results in grouped_results), default=0)
+        for rank in range(max_rank):
+            for results in grouped_results:
+                if rank < len(results):
+                    merged.append(results[rank])
+
+        return merged
 
     @staticmethod
     def _merge_priority_results(
@@ -769,8 +857,7 @@ class RAGPipeline:
         seen = set()
 
         for doc, score in priority + normal:
-            content = (doc.page_content or "").strip()
-            key = RAGPipeline._stable_content_hash(content)
+            key = RAGPipeline._document_identity(doc)
             if key in seen:
                 continue
             seen.add(key)
@@ -785,6 +872,16 @@ class RAGPipeline:
         """Return a deterministic hash for deduplication across Python processes."""
         import hashlib
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _document_identity(doc) -> tuple[str, str, str, str]:
+        metadata = doc.metadata or {}
+        return (
+            str(metadata.get("source") or ""),
+            str(metadata.get("page")) if metadata.get("page") is not None else "",
+            str(metadata.get("section_path") or ""),
+            RAGPipeline._stable_content_hash((doc.page_content or "").strip()),
+        )
 
     @staticmethod
     def _section_matches(doc, requested_sections: list[str]) -> bool:
@@ -916,13 +1013,15 @@ class RAGPipeline:
         if any(signal in q for signal in range_signals):
             return True
 
-        # Literature-survey table (paper title / ref / algorithm / drawbacks).
+        # Literature-survey tables (paper title / ref / algorithm / drawbacks).
         literature_signals = (
-            "literature survey",
-            "literature review",
             "which paper",
             "what paper",
             "paper title",
+            "paper titles",
+            "list of papers",
+            "list papers",
+            "which studies",
             "reference [",
             "ref [",
             "drawback",
@@ -996,8 +1095,7 @@ class RAGPipeline:
         rr = f" rerank={rerank_score}" if rerank_score is not None else ""
         logger.info(
             "[TRACE:{tag}] score={score}{rr} | page={page} | section={sec!r} | "
-            "subsection={sub!r} | content_type={ct!r}\n"
-            "  preview={preview!r}",
+            "subsection={sub!r} | content_type={ct!r}",
             tag=tag,
             score=score,
             rr=rr,
@@ -1005,7 +1103,6 @@ class RAGPipeline:
             sec=meta.get("section_title"),
             sub=meta.get("subsection_title"),
             ct=meta.get("content_type"),
-            preview=doc.page_content[:500],
         )
 
     @classmethod
@@ -1467,13 +1564,61 @@ class RAGPipeline:
 
     # ── Streaming query ──────────────────────────────────────────────────────
 
-    def stream_query(self, user_id: str, question: str, k: int = 15, filter_kwargs: dict | None = None, conversation_id: str | None = None):
+    def stream_query(self, user_id: str, question: str, k: int = 15, filter_kwargs: dict | None = None, conversation_id: str | None = None, request_id: str | None = None):
         """Stream answer tokens. Yields SSE-formatted strings.
 
         Format: data: <token>\n\n
         Final:  data: [DONE]\n\n
         """
         import json as _json
+
+        request_id = request_id or str(uuid.uuid4())
+        request_started = time.perf_counter()
+
+        # Generator locals belong to the helper that reads them. Initialize
+        # request/correlation state here before any yield, early return, or
+        # exception can leave the generator partially executed.
+        previous_request_id = previous_request_started = previous_llm_request_id = None
+
+        def log_request_total():
+            try:
+                logger.info("rag_latency stage=request_total request_id={} duration_ms={:.1f}", request_id, (time.perf_counter() - request_started) * 1000)
+            except Exception:
+                pass
+
+        def reset_request_context():
+            # A sync stream may resume in another Context. set() restores the
+            # prior values safely; ContextVar tokens are context-bound.
+            _llm_request_id.set(previous_llm_request_id)
+            _rag_request_started.set(previous_request_started)
+            _rag_request_id.set(previous_request_id)
+
+        try:
+            previous_request_id = _rag_request_id.get()
+            previous_request_started = _rag_request_started.get()
+            previous_llm_request_id = _llm_request_id.get()
+            _rag_request_id.set(request_id)
+            _rag_request_started.set(request_started)
+            _llm_request_id.set(request_id)
+            try:
+                logger.info("rag_latency stage=request_start request_id={} duration_ms=0", request_id)
+            except Exception:
+                pass
+            yield from self._stream_query_instrumented(
+                user_id=user_id,
+                question=question,
+                k=k,
+                filter_kwargs=filter_kwargs,
+                conversation_id=conversation_id,
+                request_id=request_id,
+            )
+        finally:
+            log_request_total()
+            reset_request_context()
+
+    def _stream_query_instrumented(self, user_id: str, question: str, k: int, filter_kwargs: dict | None, conversation_id: str | None, request_id: str):
+        import json as _json
+        first_token_logged = False
 
         sanitized = sanitize_question(question)
         question = sanitized.clean
@@ -1503,6 +1648,7 @@ class RAGPipeline:
         else:
             retrieve_k = k * 2
         scored_docs = self._retrieve(rewritten_query, k=retrieve_k, filter=metadata_filter)
+        exact_started = time.perf_counter()
         exact_evidence = []
         # Comparison/table questions use the complete table as authoritative
         # evidence. Do not add isolated exact-fact rows that can crowd it out.
@@ -1518,6 +1664,7 @@ class RAGPipeline:
             # matches (for example an expected range without the final table
             # row), so never discard the normal retrieval pool.
             scored_docs = exact_evidence + scored_docs
+        _latency_log("exact_fact_scan", (time.perf_counter() - exact_started) * 1000, evidence_count=len(exact_evidence))
 
         # DEBUG: mark final evidence before dedup/section filtering
         if self._trace_enabled():
@@ -1530,9 +1677,12 @@ class RAGPipeline:
             else None
         )
         section_keep = self._multi_part_section_keep_predicate(question, arch_keep)
+        dedup_started = time.perf_counter()
         _, unique_scored = self._dedup_and_filter(
             scored_docs, sections, k, keep_predicate=section_keep,
         )
+        _latency_log("dedup_filter", (time.perf_counter() - dedup_started) * 1000, input_count=len(scored_docs), final_context_count=len(unique_scored))
+        logger.info("rag_latency stage=final_context request_id={} chunks={}", request_id, len(unique_scored))
 
         if self._trace_enabled():
             logger.info("[TRACE:FINAL] %d chunk(s) passed to the LLM", len(unique_scored))
@@ -1543,52 +1693,47 @@ class RAGPipeline:
             yield "data: " + _json.dumps({"type": "error", "content": "No relevant documents found."}) + "\n\n"
             return
 
-        # best retrieval relevance across final evidence. Strict grounding
-        # intentionally uses this RETRIEVAL RELEVANCE threshold, NOT the
-        # final answer confidence.
-        best_retrieval_relevance = max((r for _, r in unique_scored), default=0.0)
-        if self.strict_grounding and best_retrieval_relevance < self.relevance_threshold:
-            refusal = "I don't have enough relevant information in the retrieved context to answer this question confidently."
-            context_list = self._build_context_entries(unique_scored)
-            confidence_score = self.confidence_scorer.score(
-                question=question, answer=refusal, context_list=context_list,
-            )
-            yield "data: " + _json.dumps({
-                "type": "error", "content": refusal,
-                "confidence_score": confidence_score,
-                "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
-                "rewritten_query": rewritten_query,
-            }) + "\n\n"
-            new_conversation_id = conversation_id
-            try:
-                conv = self.history.add_entry(user_id=user_id, question=question, answer=refusal, context=context_list, conversation_id=conversation_id)
-                if conv:
-                    new_conversation_id = conv.get("id", conversation_id)
-            except Exception:
-                logger.exception("Failed to persist streamed refusal")
-            yield "data: " + _json.dumps({"type": "done", "conversation_id": new_conversation_id}) + "\n\n"
-            return
-
         context_list = self._build_context_entries(unique_scored)
         yield "data: " + _json.dumps({"type": "context", "context": context_list}) + "\n\n"
 
         # Phase 10: assemble context in section-aware, document order
+        context_started = time.perf_counter()
         context_str = self._assemble_context(unique_scored)
+        logger.info("rag_latency stage=context_assembly request_id={} duration_ms={:.1f} chunk_count={} context_chars={}", request_id, (time.perf_counter() - context_started) * 1000, len(unique_scored), len(context_str))
 
         full_answer = []
-        for token in self.llm_manager.stream_answer(
-            context=context_str, question=question, history=conversation_history,
-        ):
-            full_answer.append(token)
-            yield "data: " + _json.dumps({"type": "token", "content": token}) + "\n\n"
+        stream_error_code = None
+        generation_started = time.perf_counter()
+        try:
+            for token in self.llm_manager.stream_answer(
+                context=context_str, question=question, history=conversation_history, request_id=request_id,
+            ):
+                if token == STREAM_ALL_MODELS_FAILED_MESSAGE:
+                    stream_error_code = "llm_unavailable"
+                elif token == STREAM_INTERRUPTED_MESSAGE:
+                    stream_error_code = "llm_stream_interrupted"
+                if stream_error_code:
+                    yield "data: " + _json.dumps({
+                        "type": "error",
+                        "code": stream_error_code,
+                        "content": token,
+                    }) + "\n\n"
+                    continue
+                if not first_token_logged:
+                    first_token_logged = True
+                    _latency_log("answer_first_token", (time.perf_counter() - generation_started) * 1000)
+                full_answer.append(token)
+                yield "data: " + _json.dumps({"type": "token", "content": token}) + "\n\n"
+        finally:
+                try:
+                    _latency_log("llm_generation", (time.perf_counter() - generation_started) * 1000, status="completed" if first_token_logged else "no_answer_token")
+                except Exception:
+                    # Never replace an exception from the answer stream.
+                    pass
 
         raw_answer = "".join(full_answer)
-        if (
-            STREAM_INTERRUPTED_MESSAGE in raw_answer
-            or STREAM_ALL_MODELS_FAILED_MESSAGE in raw_answer
-        ):
-            # Stream failure notices to the client as tokens, but don't treat
-            # them as generated answers for scoring or conversation memory.
+        if stream_error_code:
+            # Provider failures are structured SSE errors, never answer tokens.
             yield "data: " + _json.dumps({
                 "type": "done",
                 "conversation_id": conversation_id,
@@ -1596,11 +1741,13 @@ class RAGPipeline:
             return
 
         answer = self.llm_manager.audit_and_normalize_answer(question, raw_answer, context_str)
+        confidence_started = time.perf_counter()
         confidence_score = self.confidence_scorer.score(
             question=question,
             answer=answer,
             context_list=context_list,
         )
+        _latency_log("confidence_scoring", (time.perf_counter() - confidence_started) * 1000)
         retrieval_trace = {
             "query": question,
             "rewritten_query": rewritten_query,
@@ -1613,13 +1760,16 @@ class RAGPipeline:
             "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
         }
         new_conversation_id = conversation_id
+        persistence_started = time.perf_counter()
         try:
             conv = self.history.add_entry(user_id=user_id, question=question, answer=answer, context=context_list, conversation_id=conversation_id)
             if conv:
                 new_conversation_id = conv.get("id", conversation_id)
                 # Generate a better title for brand-new conversations
                 if not conversation_id:
+                    title_started = time.perf_counter()
                     better_title = self.generate_conversation_title(question, answer)
+                    _latency_log("title_generation", (time.perf_counter() - title_started) * 1000)
                     self.history.rename_conversation(
                         entry_id=new_conversation_id,
                         new_title=better_title,
@@ -1627,6 +1777,7 @@ class RAGPipeline:
                     )
         except Exception:
             logger.exception("Failed to persist streamed conversation")
+        _latency_log("persistence", (time.perf_counter() - persistence_started) * 1000)
 
         yield "data: " + _json.dumps({
             "type": "done",
@@ -1665,11 +1816,25 @@ class RAGPipeline:
                         resolved_paths.append(str(DOCUMENT_DIR / identifier))
                 if resolved_paths:
                     conditions.append({"source": {"$in": resolved_paths}})
-            if filter_kwargs.get("doc_ids"):
-                conditions.append({"doc_id": {"$in": (
-                    filter_kwargs["doc_ids"] if isinstance(filter_kwargs["doc_ids"], list)
-                    else [filter_kwargs["doc_ids"]]
-                )}})
+            if filter_kwargs.get("doc_ids") is not None:
+                doc_ids = filter_kwargs["doc_ids"]
+                doc_ids = doc_ids if isinstance(doc_ids, list) else [doc_ids]
+                resolved_paths = []
+                for doc_id in doc_ids:
+                    doc = self.doc_store.get(doc_id, user_id=user_id)
+                    if doc is not None and doc.get("file_path"):
+                        resolved_paths.append(doc["file_path"])
+                conditions.append({"source": {"$in": resolved_paths or [""]}})
+            collection_id = filter_kwargs.get("collection")
+            if collection_id:
+                collection = self.collection_store.get(collection_id, user_id=user_id)
+                resolved_paths = []
+                if collection:
+                    for doc_id in collection.get("doc_ids", []):
+                        doc = self.doc_store.get(doc_id, user_id=user_id)
+                        if doc is not None and doc.get("file_path"):
+                            resolved_paths.append(doc["file_path"])
+                conditions.append({"source": {"$in": resolved_paths or [""]}})
         if not conditions:
             return None
         if len(conditions) == 1:
@@ -1800,46 +1965,6 @@ class RAGPipeline:
                 logger.info("[TRACE:FINAL] %d chunk(s) passed to the LLM", len(unique_scored))
                 for doc, score in unique_scored:
                     self._debug_log_chunk("FINAL", doc, score)
-
-            # best retrieval relevance across final evidence. Strict grounding
-            # intentionally uses this RETRIEVAL RELEVANCE threshold, NOT the
-            # final answer confidence.
-            best_retrieval_relevance = max((s for _, s in unique_scored), default=0.0)
-
-            if self.strict_grounding and best_retrieval_relevance < self.relevance_threshold:
-                refusal = "I don't have enough relevant information in the retrieved context to answer this question confidently."
-                context_list = self._build_context_entries(unique_scored)
-                confidence_score = self.confidence_scorer.score(
-                    question=question, answer=refusal, context_list=context_list,
-                )
-                retrieval_trace = {
-                    "query": question,
-                    "rewritten_query": rewritten_query,
-                    "chunks_retrieved": len(unique_scored),
-                    "chunks_before_dedup": len(scored_docs),
-                    "duplicates_removed": len(scored_docs) - len(unique_scored),
-                    "best_retrieval_relevance": best_retrieval_relevance,
-                    "threshold": self.relevance_threshold,
-                    "retrieval_relevance_scores": [c["retrieval_relevance"] for c in context_list],
-                    # Legacy key preserved for compatibility — this is RETRIEVAL
-                    # RELEVANCE per chunk, not answer confidence. Do not surface
-                    # near the word "confidence" in the UI.
-                    "scores": [c["confidence_percent"] for c in context_list],
-                    "retrieval_mode": self._get_retrieval_mode_display(user_id=user_id),
-                }
-                try:
-                    self.history.add_entry(user_id=user_id, question=question, answer=refusal, context=context_list, conversation_id=conversation_id)
-                except Exception:
-                    logger.exception("Failed to persist query refusal")
-                return {
-                    "question": question,
-                    "answer": refusal,
-                    "context": context_list,
-                    "retrieval_trace": retrieval_trace,
-                    "confidence_score": confidence_score,
-                    "grounded": False,
-                    "success": False,
-                }
 
             # Phase 10: assemble context in section-aware, document order
             context_str = self._assemble_context(unique_scored)

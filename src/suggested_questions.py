@@ -41,7 +41,7 @@ class QuestionSuggester:
                 return [str(q) for q in questions[:count]]
             return []
         except json.JSONDecodeError as e:
-            logger.error(f"Suggested questions JSON parse failed: {e}. Raw: {raw[:200]}")
+            logger.error(f"Suggested questions JSON parse failed: {e}. Raw response length: {len(raw)}")
             # Fallback: split raw text into lines as a best-effort recovery
             lines = [l.strip("- •\t ") for l in raw.splitlines() if l.strip()]
             return lines[:count]

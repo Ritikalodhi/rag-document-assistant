@@ -42,6 +42,7 @@ requests>=2.32.3
 loguru>=0.7.2
 pandas>=2.2.2
 markdown>=3.6
+sqlalchemy>=2.0
 
 rank-bm25>=0.2.2
 python-jose[cryptography]>=3.3.0

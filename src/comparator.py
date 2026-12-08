@@ -61,7 +61,7 @@ class DocumentComparator:
                 "overall_match_percent": data.get("overall_match_percent", 0),
             }
         except json.JSONDecodeError as e:
-            logger.error(f"Comparison JSON parse failed: {e}. Raw: {raw[:200]}")
+            logger.error(f"Comparison JSON parse failed: {e}. Raw response length: {len(raw)}")
             return {
                 "matching_points": [],
                 "missing_in_a": [],

@@ -37,11 +37,33 @@ def _internal_error(error: Exception, context: str) -> HTTPException:
     )
 
 
-def _process_upload(contents: bytes, file_path: Path, filename: str, user_id: str, collection_id: str | None):
-    """Write and ingest an uploaded document in a worker thread."""
+async def _save_upload_limited(file: UploadFile, file_path: Path) -> int:
+    """Stream an upload to disk, enforcing the configured limit while reading."""
+    total_bytes = 0
+    try:
+        with file_path.open("wb") as destination:
+            while True:
+                read_size = max(1, min(64 * 1024, MAX_FILE_SIZE - total_bytes + 1))
+                chunk = await file.read(read_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > MAX_FILE_SIZE:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds {MAX_FILE_SIZE // (1024*1024)} MB limit.",
+                    )
+                destination.write(chunk)
+        return total_bytes
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
+
+def _process_upload(file_path: Path, filename: str, user_id: str, collection_id: str | None):
+    """Ingest an uploaded document already streamed to its source path."""
     succeeded = False
     try:
-        file_path.write_bytes(contents)
         result = rag.add_document(user_id=user_id, file_path=str(file_path), collection_id=collection_id)
         if result["success"]:
             succeeded = True
@@ -146,6 +168,7 @@ app.include_router(auth_router)
 
 class FilterCriteria(BaseModel):
     document_id: str | None = None
+    doc_ids: list[str] | None = None
     filename: str | None = None
     collection: str | None = None
     tags: list[str] | None = None
@@ -262,16 +285,13 @@ async def upload_document(file: UploadFile = File(...), collection_id: str | Non
     if file_ext not in SUPPORTED_FILE_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported file type '{file_ext}'.")
 
-    contents = await file.read()
-    if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File exceeds {MAX_FILE_SIZE // (1024*1024)} MB limit.")
-
     # Use UUID prefix to avoid filename collisions between users/uploads
     unique_name = f"{uuid.uuid4().hex}_{safe_name}"
     file_path = DOCUMENT_DIR / unique_name
     try:
+        await _save_upload_limited(file, file_path)
         return await asyncio.to_thread(
-            _process_upload, contents, file_path, safe_name, user_id, collection_id
+            _process_upload, file_path, safe_name, user_id, collection_id
         )
     except EmptyDocumentError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -291,24 +311,26 @@ async def upload_document_async(file: UploadFile = File(...), collection_id: str
     if file_ext not in SUPPORTED_FILE_TYPES:
         raise HTTPException(status_code=400, detail=f"Unsupported file type '{file_ext}'.")
 
-    contents = await file.read()
-    if len(contents) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File exceeds {MAX_FILE_SIZE // (1024*1024)} MB limit.")
-
     # Use UUID prefix to avoid filename collisions
     unique_name = f"{uuid.uuid4().hex}_{safe_name}"
     file_path = DOCUMENT_DIR / unique_name
     try:
-        await asyncio.to_thread(file_path.write_bytes, contents)
+        await _save_upload_limited(file, file_path)
     except Exception as exc:
+        if isinstance(exc, HTTPException):
+            raise
         raise _internal_error(exc, "saving uploaded document") from exc
 
-    job_id = await asyncio.to_thread(
-        job_store.create_job,
-        user_id=user_id,
-        filename=unique_name,
-        collection_id=collection_id,
-    )
+    try:
+        job_id = await asyncio.to_thread(
+            job_store.create_job,
+            user_id=user_id,
+            filename=unique_name,
+            collection_id=collection_id,
+        )
+    except Exception as exc:
+        file_path.unlink(missing_ok=True)
+        raise _internal_error(exc, "creating upload job") from exc
 
     return AsyncUploadResponse(job_id=job_id, status="queued", message="Upload accepted and is being processed.")
 
@@ -507,15 +529,34 @@ def compare_versions(doc_id: str, v1: int = 1, v2: int = 2, user_id: str = Depen
 @app.get("/api/query/stream", tags=["Query"])
 async def stream_query(question: str, k: int = Query(default=TOP_K, ge=1, le=30), filter: str | None = None, conversation_id: str | None = None, user_id: str = Depends(get_current_user_id)):
     import json
+    import time
+    request_id = str(uuid.uuid4())
+    request_started = time.perf_counter()
+    first_event = True
     filter_kwargs = None
     if filter:
         try:
-            filter_kwargs = json.loads(filter)
-        except Exception:
-            pass
+            parsed_filter = json.loads(filter)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid query filter JSON.") from exc
+        if not isinstance(parsed_filter, dict):
+            raise HTTPException(status_code=400, detail="Query filter must be a JSON object.")
+        filter_kwargs = parsed_filter
     from fastapi.responses import StreamingResponse
     def generate():
-        yield from rag.stream_query(user_id=user_id, question=question, k=k, filter_kwargs=filter_kwargs, conversation_id=conversation_id)
+        nonlocal first_event
+        try:
+            for frame in rag.stream_query(user_id=user_id, question=question, k=k, filter_kwargs=filter_kwargs, conversation_id=conversation_id, request_id=request_id):
+                if first_event:
+                    first_event = False
+                    try:
+                        event = json.loads(frame.split("data: ", 1)[1])
+                    except Exception:
+                        event = {}
+                    logger.info("rag_latency stage=first_sse_event request_id={} duration_ms={:.1f} event_type={}", request_id, (time.perf_counter() - request_started) * 1000, event.get("type", "unknown"))
+                yield frame
+        finally:
+            logger.info("rag_latency stage=request_total request_id={} duration_ms={:.1f}", request_id, (time.perf_counter() - request_started) * 1000)
     return StreamingResponse(generate(), media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 

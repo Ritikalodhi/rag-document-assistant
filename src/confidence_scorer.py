@@ -74,16 +74,9 @@ class AnswerConfidenceScorer:
 
         Args:
             question: The user's question.
-    3. SUPPORT: The answer must avoid claims that go beyond what a reasonable
-        reading would assert as given; speculative or invented details reduce the
-        score.
-    4. SPECIFICITY: For attribute/value questions, mentioning the attribute is
-        not enough. The requested value must be supplied, or the answer must
-        explicitly say it is absent. Related attributes do not count as values.
-    5. EXHAUSTIVENESS: If the question asks for several or all attributes,
-        reduce the score for each requested attribute that is missing.
-            run_llm_judge: If True, call the LLM to score completeness.
-                           Adds ~1s latency. Default False for speed.
+            answer: The generated answer.
+            context_list: Retrieved evidence entries.
+            run_llm_judge: Override the automatic completeness-judge routing.
         """
         # 1. Retrieval relevance — average of per-chunk retrieval relevance.
         #    This is NOT answer confidence; it only measures how relevant
@@ -133,22 +126,13 @@ class AnswerConfidenceScorer:
         # of correctness. Frontends should label it as an answer-quality
         # indicator, never as "X% chance the answer is correct".
         #
-        # Weights (35% retrieval relevance / 40% grounding / 25%
-        # completeness) are used as recommended, with ONE deliberate
-        # architectural adjustment: a multiplicative grounding gate.
-        #
-        # Rationale: grounding is the only component that directly detects
-        # unsupported facts — the most damaging failure mode. A weighted
-        # average alone lets strong retrieval relevance (35%) prop up a
-        # hallucinated answer (e.g. retrieval 90 + grounding 5 +
-        # completeness 60 -> ~52, grade D/E — still too generous).
-        # The gate scales the weighted blend by (0.25 + 0.75 * grounding)
-        # so weak evidence support sharply limits the final score while a
-        # fully-grounded answer is untouched (gate = 1.0, no inflation).
+        # Retrieval relevance is a relative ranking signal, not a calibrated
+        # probability. Keep it as a separate diagnostic and score the answer
+        # from evidence support and requested-part coverage instead.
+        # The grounding gate keeps a complete-sounding but unsupported answer
+        # from receiving a high score.
         composite = round(
-            (retrieval_relevance * 0.35
-             + grounding_score * 0.40
-             + completeness * 0.25)
+            (grounding_score * 0.5 + completeness * 0.5)
             * (0.25 + 0.75 * grounding_score / 100.0),
             1,
         )
@@ -303,7 +287,11 @@ class AnswerConfidenceScorer:
         following segments are inherited value requests, not broad prose.
         """
         parts = cls._requested_parts(question)
-        if len(parts) < 2 or not cls._is_attribute_value_part(parts[0]):
+        if len(parts) < 2 or not re.match(
+            r"^(?:what|which|how\s+(?:many|much|long|old))\b",
+            parts[0],
+            re.IGNORECASE,
+        ):
             return False
         return any(
             not re.match(r"^(?:what|which|how|explain|describe|compare)\b", part, re.I)
@@ -320,8 +308,12 @@ class AnswerConfidenceScorer:
         requests, even though they are bare noun phrases.
         """
         text = (part or "").strip()
-        if re.match(r"^(?:what|which|how)\b", text, re.I):
+        if re.match(r"^(?:what|which)\b", text, re.I):
             return True
+        if re.match(r"^how\s+(?:many|much|long|old)\b", text, re.I):
+            return True
+        if re.match(r"^how\b", text, re.I):
+            return False
         if re.match(r"^(?:explain|describe|compare|summarize|summarise|overview)\b", text, re.I):
             return False
         tokens = AnswerConfidenceScorer._requested_attribute_tokens(text)
@@ -361,14 +353,16 @@ class AnswerConfidenceScorer:
         if not parts:
             return False, 0.0
 
-        # Collect parts that request specific attribute values
-        attr_parts = []
-        for p in parts:
-            if cls._is_attribute_value_part(p):
-                attr_parts.append(p)
-
-        if not attr_parts and cls._is_specific_attribute_question(question):
+        # This strict gate is for direct value questions and bare attribute
+        # lists only. Applying it to every fragment of a prose/process
+        # question mistakes lexical variation (e.g. "identified records" for
+        # "initial results") for a missing answer.
+        if cls._is_multi_attribute_value_question(question):
+            attr_parts = [p for p in parts if cls._is_attribute_value_part(p)]
+        elif cls._is_specific_attribute_question(question):
             attr_parts = [parts[0]]
+        else:
+            return False, 0.0
 
         numeric_intent = re.compile(
             r"\b(?:how\s+(?:many|much|long|old)|what\s+(?:year|date|version|percentage)|which\s+version)\b",

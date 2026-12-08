@@ -100,6 +100,40 @@ def test_multipart_question_triggers_llm_judge():
     assert result["answer_completeness"] == 75.0
 
 
+def test_methodology_question_with_requested_details_uses_semantic_judge():
+    question = (
+        "How did the authors conduct their literature review? Report how many "
+        "initial results they found, how many relevant articles remained after "
+        "applying their criteria, and which research databases and supplementary "
+        "search methods they used."
+    )
+    answer = (
+        "The authors initially identified 1,284 records. After excluding works "
+        "published before 2020, 231 relevant articles remained. They searched "
+        "Scopus, Web of Science, IEEE Xplore, and ScienceDirect, selected "
+        "representative and most-cited works to reduce redundancy, used backward "
+        "snowballing, and supplemented the search with Connected Papers."
+    )
+    stub = _StubLLMManager(response='{"score": 96, "reason": "all requested facts are covered"}')
+    scorer = AnswerConfidenceScorer(stub)
+
+    result = scorer.score(
+        question,
+        answer,
+        [{"content": answer, "retrieval_relevance": 39.7}],
+    )
+
+    assert AnswerConfidenceScorer._is_multi_attribute_value_question(question) is False
+    assert AnswerConfidenceScorer._is_multi_attribute_value_question(
+        "What optimizer, learning rate, and dropout were used?"
+    ) is True
+    assert stub.invoke_called is True
+    assert result["answer_completeness"] == 96.0
+    assert result["retrieval_relevance"] == 39.7
+    assert result["composite_score"] >= 85.0
+    assert result["completeness_reason"] == "all requested facts are covered"
+
+
 # ── LLM judge success path ───────────────────────────────────────────────
 
 def test_llm_judge_success_uses_returned_score():

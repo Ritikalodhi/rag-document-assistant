@@ -6,6 +6,7 @@ filters by it.
 
 import json
 import pickle
+import time
 from pathlib import Path
 
 from langchain_chroma import Chroma
@@ -13,11 +14,17 @@ from rank_bm25 import BM25Okapi
 from src import config
 from src.config import (
     LLM_PROVIDER,
-    CHROMA_PERSIST_DIR, RERANKER_CANDIDATES,
+    CHROMA_PERSIST_DIR, RERANKER_CANDIDATES, RERANKER_MAX_INPUT_CANDIDATES,
 )
 from src.embeddings import EmbeddingManager
 from src.reranker import CrossEncoderReranker
 from loguru import logger
+from src.embeddings import _rag_request_id, _rag_subquery_index
+
+
+def _latency_log(stage: str, duration_ms: float, **fields) -> None:
+    safe_fields = " ".join(f"{key}={value}" for key, value in fields.items())
+    logger.info("rag_latency stage={} request_id={} subquery_index={} duration_ms={:.1f} {}", stage, _rag_request_id.get() or "-", _rag_subquery_index.get() or "-", duration_ms, safe_fields)
 
 
 class VectorRetriever:
@@ -27,6 +34,11 @@ class VectorRetriever:
         self.collection_name = collection_name
         self.persist_dir = persist_dir
         self._bm25_path = Path(config.DATA_DIR) / "bm25_index.pkl"
+        logger.info(
+            "Reranker candidate limits configured: retrieval_candidates={}, max_input_candidates={}",
+            RERANKER_CANDIDATES,
+            RERANKER_MAX_INPUT_CANDIDATES,
+        )
         self.embeddings = EmbeddingManager()
         self.last_retrieval_mode = "unknown"
         logger.info(f"Initialized embeddings for provider: {LLM_PROVIDER}")
@@ -164,7 +176,9 @@ class VectorRetriever:
     def retrieve_reranked(self, query: str, k: int = 4, filter: dict | None = None) -> list[tuple]:
         """Hybrid retrieval + optional cross-encoder re-ranking."""
         candidate_count = max(k, RERANKER_CANDIDATES)
+        started = time.perf_counter()
         candidates = self.retrieve_with_scores(query, k=candidate_count, filter=filter)
+        _latency_log("reranker_input", (time.perf_counter() - started) * 1000, candidate_count=len(candidates))
 
         if not candidates:
             return []
@@ -172,7 +186,26 @@ class VectorRetriever:
         if not self._reranker.available:
             return candidates[:k]
 
-        reranked = self._reranker.rerank(query, candidates, top_k=k)
+        return self.rerank_candidates(query, candidates, top_k=k)
+
+    def rerank_candidates(
+        self,
+        query: str,
+        candidates: list[tuple],
+        top_k: int | None = None,
+    ) -> list[tuple]:
+        """Re-rank an already fused candidate pool, applying the input cap once."""
+        if not candidates:
+            return []
+        if not self._reranker.available:
+            return candidates if top_k is None else candidates[:top_k]
+
+        candidate_count_before_cap = len(candidates)
+        candidates = candidates[:max(0, RERANKER_MAX_INPUT_CANDIDATES)]
+        _latency_log("reranker_hard_cap", 0, candidates_before_cap=candidate_count_before_cap, input_count=len(candidates), configured_cap=RERANKER_MAX_INPUT_CANDIDATES)
+        started = time.perf_counter()
+        reranked = self._reranker.rerank(query, candidates, top_k=top_k)
+        _latency_log("reranking", (time.perf_counter() - started) * 1000, input_count=len(candidates), output_count=len(reranked))
         return [(r.document, r.confidence_percent) for r in reranked]
 
     def retrieve_tables(
@@ -204,22 +237,32 @@ class VectorRetriever:
         if not self._reranker.available:
             return candidates[:k]
 
+        candidate_count_before_cap = len(candidates)
+        candidates = candidates[:max(0, RERANKER_MAX_INPUT_CANDIDATES)]
+        _latency_log("table_reranker_hard_cap", 0, candidates_before_cap=candidate_count_before_cap, input_count=len(candidates), configured_cap=RERANKER_MAX_INPUT_CANDIDATES)
         reranked = self._reranker.rerank(query, candidates, top_k=k)
         return [(r.document, r.confidence_percent) for r in reranked]
 
     def retrieve_with_scores(self, query: str, k: int = 4, filter: dict | None = None) -> list[tuple]:
         """Hybrid RRF retrieval. Returns (Document, confidence_percent) pairs."""
+        started = time.perf_counter()
         dense_results = self._dense_retrieve(query, k=k * 3, filter=filter)
+        _latency_log("dense_retrieval", (time.perf_counter() - started) * 1000, result_count=len(dense_results))
+        started = time.perf_counter()
         sparse_results = self._sparse_retrieve(query, k=k * 3, filter=filter) if self._bm25 else []
+        _latency_log("bm25_retrieval", (time.perf_counter() - started) * 1000, result_count=len(sparse_results))
 
+        started = time.perf_counter()
         fused, mode = self._compose_results(dense_results, sparse_results, k=k)
+        _latency_log("rrf_fusion", (time.perf_counter() - started) * 1000, dense_count=len(dense_results), bm25_count=len(sparse_results), fused_count=len(fused))
         self.last_retrieval_mode = mode
 
-        # Dense confidence from cosine distance
+        # Confidence keys include metadata and the full text so chunks with
+        # shared prefixes or repeated content in different sources stay distinct.
         dense_conf = {}
         for doc, dist in dense_results:
             conf = round(max(0.0, min(1.0, 1 - dist / 2)) * 100, 1)
-            dense_conf[doc.page_content[:200]] = conf
+            dense_conf[self._document_key(doc)] = conf
 
         # BM25 confidence normalized to 0-100 against the max score in this
         # result set — replaces the old flat 50.0/60.0 constants.
@@ -228,12 +271,17 @@ class VectorRetriever:
             max_bm25_score = max(score for _, score in sparse_results) or 1.0
             for doc, score in sparse_results:
                 conf = round(min(1.0, max(0.0, score / max_bm25_score)) * 100, 1)
-                bm25_conf[doc.page_content[:200]] = conf
+                bm25_conf[self._document_key(doc)] = conf
 
         final = []
-        for doc, _ in fused:
-            key = doc.page_content[:200]
-            if key in dense_conf:
+        max_rrf_score = max((score for _, score in fused), default=0.0)
+        for doc, fused_score in fused:
+            key = self._document_key(doc)
+            if mode == "hybrid" and max_rrf_score > 0:
+                # Dense and BM25 scores have different scales. In hybrid mode
+                # use normalized RRF only as a relative ranking signal.
+                confidence = round(fused_score / max_rrf_score * 100, 1)
+            elif key in dense_conf:
                 confidence = dense_conf[key]
             elif key in bm25_conf:
                 confidence = bm25_conf[key]
@@ -243,6 +291,16 @@ class VectorRetriever:
 
         logger.info(f"{mode.title()} retrieval: {len(final)} results for: {query[:50]}...")
         return final
+
+    @staticmethod
+    def _document_key(doc) -> tuple[str, str, str, str]:
+        metadata = doc.metadata or {}
+        return (
+            str(metadata.get("source") or ""),
+            str(metadata.get("page")) if metadata.get("page") is not None else "",
+            str(metadata.get("section_path") or ""),
+            doc.page_content or "",
+        )
 
     @staticmethod
     def _compose_results(dense_results: list[tuple], sparse_results: list[tuple], k: int = 4) -> tuple[list[tuple], str]:
@@ -258,16 +316,16 @@ class VectorRetriever:
     @staticmethod
     def _rrf(dense: list[tuple], sparse: list[tuple], k: int = 60) -> list[tuple]:
         """Reciprocal Rank Fusion."""
-        scores: dict[str, float] = {}
-        docs: dict[str, object] = {}
+        scores: dict[tuple[str, str, str, str], float] = {}
+        docs: dict[tuple[str, str, str, str], object] = {}
 
         for rank, (doc, _) in enumerate(dense):
-            key = doc.page_content
+            key = VectorRetriever._document_key(doc)
             scores[key] = scores.get(key, 0) + 1 / (k + rank + 1)
             docs[key] = doc
 
         for rank, (doc, _) in enumerate(sparse):
-            key = doc.page_content
+            key = VectorRetriever._document_key(doc)
             scores[key] = scores.get(key, 0) + 1 / (k + rank + 1)
             docs[key] = doc
 

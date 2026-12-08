@@ -50,7 +50,7 @@ class DocumentSummarizer:
                 "important_entities": data.get("important_entities", []),
             }
         except json.JSONDecodeError as e:
-            logger.error(f"Summary JSON parse failed: {e}. Raw: {raw[:200]}")
+            logger.error(f"Summary JSON parse failed: {e}. Raw response length: {len(raw)}")
             return {
                 "executive_summary": raw.strip() if "raw" in dir() else "Summary unavailable.",
                 "key_topics": [],

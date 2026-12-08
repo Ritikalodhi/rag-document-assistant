@@ -85,6 +85,7 @@ export function useChat() {
                       content: event.content,
                       isStreaming: false,
                       confidence_score: event.confidence_score,
+                      error_code: event.code,
                     }
                     : m,
                 ),

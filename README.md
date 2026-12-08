@@ -15,7 +15,7 @@ The project contains a FastAPI backend and a React + Vite frontend. The backend 
 - Generate answers with either Google Gemini or OpenAI, with retry, timeout, and fallback-model support.
 - Support token streaming answers via Server-Sent Events (SSE).
 - Return answer context, source filenames, page numbers when available, retrieval trace, and multi-dimensional confidence scoring.
-- Enforce strict grounding — refuses to answer when retrieval confidence is below a configurable threshold.
+- Ground answers in retrieved evidence; report answer quality from evidence support and completeness, with retrieval relevance shown separately.
 - Protect against prompt injection: detects/redacts prompt leakage, jailbreak attempts, instruction injection, separator injection, and unicode-based attacks.
 - Fully multi-tenant: every document, conversation, collection, version, and async job is scoped by `user_id`; no cross-tenant data leakage.
 - Process large uploads asynchronously with a background worker — stage tracking (`queued → parsing → chunking → embedding → indexing → completed/failed`), progress percentages, Redis-backed job store (with in-memory fallback), and retry logic (3 retries).
@@ -183,8 +183,8 @@ LLM_REQUEST_TIMEOUT=60
 LLM_FALLBACK_MODEL=gemini-3.1-flash-lite  # optional fallback model name
 
 # Grounding
-RELEVANCE_THRESHOLD=70.0        # minimum chunk confidence to answer
-STRICT_GROUNDING=true           # refuse answers below threshold
+RELEVANCE_THRESHOLD=0.0          # legacy setting; retrieval scores are not calibrated
+STRICT_GROUNDING=true           # keep generation grounded in retrieved evidence
 
 # Server
 API_HOST=0.0.0.0
@@ -422,9 +422,9 @@ These files are local development state. Do not commit real user documents, API 
 9. During a query, the retriever combines dense vector results and sparse BM25 results with Reciprocal Rank Fusion.
 10. If enabled, a cross-encoder re-ranker re-scores the candidate pool and returns the top `k`.
 11. Queries are sanitized against prompt injection, optionally rewritten for better retrieval, and filtered by detected document section (abstract, conclusion, etc.).
-12. If the best retrieval confidence is below `RELEVANCE_THRESHOLD` and `STRICT_GROUNDING` is on, the system refuses to answer (hallucination prevention).
+12. Retrieval scores are relative ranking signals, not calibrated confidence values; a score threshold is not used to reject otherwise non-empty evidence.
 13. Otherwise, the selected context is sent to the configured LLM, optionally with recent conversation memory for multi-turn follow-ups.
-14. The response includes the answer, supporting context, confidence score (retrieval + completeness + source coverage), grounding status, and full retrieval trace.
+14. The response includes the answer, supporting context, answer-quality score (grounding + completeness), retrieval relevance, grounding status, and full retrieval trace.
 15. Every Q&A exchange is persisted to conversation history, scoped by `user_id`.
 
 ## Security Features
@@ -448,8 +448,8 @@ These files are local development state. Do not commit real user documents, API 
 - **Query rewriting** — vague/casual questions are rewritten into keyword-rich retrieval queries via LLM.
 - **Section-aware retrieval** — detects queries targeting abstract/introduction/conclusion/methodology/references/results/discussion.
 - **Content deduplication** — deterministic SHA-256 content hashing removes duplicate chunks before answer generation.
-- **Strict grounding** — configurable relevance threshold refuses low-confidence answers.
-- **Multi-dimensional confidence scoring** — `retrieval_confidence`, `answer_completeness`, `source_coverage`, `composite_score`, and an A–F grade.
+- **Strict grounding** — answers are constrained to retrieved evidence; unsupported claims reduce the answer-quality score.
+- **Multi-dimensional answer-quality scoring** — `answer_completeness`, `source_coverage`, `composite_score`, and an A–F grade; relative `retrieval_confidence` is exposed separately as a ranking diagnostic.
 - **Retrieval trace** — every answer includes the rewritten query, chunk scores, duplicates removed, and retrieval mode for full auditability.
 - **Metadata question interception** — questions like "what's the filename?" are answered directly without an LLM call.
 
@@ -502,9 +502,9 @@ Queries return no relevant documents:
 - Try increasing `k` in the query request.
 - Rephrase the question to use terms present in the document.
 
-Queries refuse to answer (low confidence):
+Queries return incomplete or weakly relevant evidence:
 
-- Lower `RELEVANCE_THRESHOLD` or set `STRICT_GROUNDING=false` (not recommended for production).
+- Inspect the retrieval trace and document filter, then rephrase the query using its requested facts or terminology from the document.
 - Upload more relevant documents.
 - Reduce `CHUNK_SIZE` for more granular retrieval.
 

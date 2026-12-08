@@ -423,17 +423,12 @@ class DocumentProcessor:
 
     @staticmethod
     def _log_extraction_stats(path: Path, pages: list[dict]) -> None:
-        """Log filename, page count, chars per page, first 500 chars of selected pages."""
+        """Log filename, page count, and character counts without document text."""
         filename = path.name
         logger.info(f"── PDF extraction stats for {filename!r} ──")
         logger.info(f"  pages: {len(pages)}")
         for p in pages:
             logger.info(f"  page {p['page']}: {len(p['text'])} chars")
-        # First 500 chars of pages 1, 5, 10 (0-indexed: 0, 4, 9)
-        for page_idx in (0, 4, 9):
-            if page_idx < len(pages):
-                sample = pages[page_idx]["text"][:500]
-                logger.info(f"  page {page_idx + 1} first 500 chars:\n{sample}")
         logger.info(f"── end extraction stats for {filename!r} ──")
 
     def _section_aware_split(self, documents: list[Document]) -> list[Document]:

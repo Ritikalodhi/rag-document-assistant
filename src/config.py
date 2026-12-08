@@ -70,6 +70,7 @@ API_PORT = int(os.getenv("API_PORT", "8000"))
 RERANKER_ENABLED = os.getenv("RERANKER_ENABLED", "true").lower() in ("1", "true", "yes")
 RERANKER_MODEL = os.getenv("RERANKER_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2").strip()
 RERANKER_CANDIDATES = int(os.getenv("RERANKER_CANDIDATES", "30"))
+RERANKER_MAX_INPUT_CANDIDATES = int(os.getenv("RERANKER_MAX_INPUT_CANDIDATES", str(RERANKER_CANDIDATES)))
 
 # ── Conversation Memory ───────────────────────────────────────────────────────
 MEMORY_WINDOW = int(os.getenv("MEMORY_WINDOW", "10"))        # last N exchanges to inject

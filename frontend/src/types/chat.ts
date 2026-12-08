@@ -52,6 +52,7 @@ export interface SSETokenEvent {
 export interface SSEErrorEvent {
   type: 'error';
   content: string;
+  code?: string;
   confidence_score?: ConfidenceScore;
   retrieval_mode?: string;
   rewritten_query?: string;
@@ -96,4 +97,5 @@ export interface Message {
   timestamp: number;
   isStreaming?: boolean;
   error?: string;
+  error_code?: string;
 }

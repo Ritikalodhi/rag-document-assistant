@@ -53,14 +53,14 @@ def make_pipeline(results):
     return pipeline
 
 
-def test_query_refuses_when_best_context_is_below_threshold():
+def test_query_does_not_refuse_retrieved_evidence_from_uncalibrated_score():
     pipeline = make_pipeline([(Document(page_content="weak chunk", metadata={"source": "a.pdf"}), 40.0)])
 
     result = pipeline.query(user_id="test_user", question="What is the conclusion?")
 
-    assert result["success"] is False
-    assert result["grounded"] is False
-    assert "enough relevant information" in result["answer"].lower()
+    assert result["success"] is True
+    assert result["grounded"] is True
+    assert result["answer"] == "fake answer"
 
 
 def test_query_answers_when_context_is_above_threshold():

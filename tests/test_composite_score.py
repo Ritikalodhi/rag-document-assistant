@@ -1,15 +1,14 @@
 """Unit tests for the composite quality score in AnswerConfidenceScorer.
 
 The composite is a TRANSPARENT QUALITY SCORE (0-100), not a calibrated
-probability of correctness. Weighted blend:
-  retrieval_relevance * 0.35 + grounding * 0.40 + completeness * 0.25
-with a multiplicative grounding gate (0.25 + 0.75 * grounding/100) so that
-unsupported facts cannot be propped up by strong retrieval.
+probability of correctness. It blends grounding and completeness equally,
+then applies a grounding gate (0.25 + 0.75 * grounding/100). Relative
+retrieval relevance is reported separately and does not lower answer quality.
 
 Scenarios covered:
 - strong retrieval + grounded complete answer  -> high
 - strong retrieval + hallucinated answer       -> low
-- weak retrieval + plausible answer            -> moderate/low
+- weak retrieval rank + grounded complete answer -> high answer quality
 - short correct answer                         -> high (no brevity penalty)
 - incomplete answer                            -> reduced
 - refusal (unsupported question)               -> moderate, not auto-high
@@ -68,15 +67,49 @@ def test_strong_retrieval_hallucinated_answer_scores_low(scorer):
     assert result["grounding_score"] <= 40.0
 
 
-def test_weak_retrieval_plausible_answer(scorer):
+def test_low_retrieval_rank_does_not_lower_grounded_answer_quality(scorer):
     q = "How many encoder layers does the model have?"
     answer = "The model has 6 encoder layers."
     result = _score(
         scorer, q, answer, _ctx(SUPPORTIVE_CONTEXT, relevance=25.0)
     )
-    # Grounded and complete but retrieval was weak -> moderate, not high.
-    assert result["composite_score"] <= 75.0
+    # Ranking scores are relative and uncalibrated; answer quality comes from
+    # evidence support and completeness, while relevance remains diagnostic.
+    assert result["composite_score"] >= 85.0
     assert result["retrieval_relevance"] == 25.0
+
+
+def test_correct_answer_is_not_low_confidence_for_low_relative_retrieval_score(scorer):
+    question = (
+        "How did the authors conduct their literature review? Report how many "
+        "initial results they found, how many relevant articles remained after "
+        "applying their criteria, and which research databases and supplementary "
+        "search methods they used."
+    )
+    context = (
+        "The initial search returned 1,284 results. Works published before 2020 "
+        "were excluded, leaving 231 relevant articles. The authors selected "
+        "representative and most-cited works to reduce redundancy. They searched "
+        "Scopus, Web of Science, IEEE Xplore, and ScienceDirect. Backward "
+        "snowballing and Connected Papers were supplementary search methods."
+    )
+    answer = (
+        "The authors initially identified 1,284 records. After excluding works "
+        "published before 2020, 231 relevant articles remained. They searched "
+        "Scopus, Web of Science, IEEE Xplore, and ScienceDirect, selected "
+        "representative and most-cited works to reduce redundancy, used backward "
+        "snowballing, and supplemented the search with Connected Papers."
+    )
+    result = scorer.score(
+        question,
+        answer,
+        [{"content": context, "retrieval_relevance": 39.7}],
+        run_llm_judge=False,
+    )
+
+    assert result["retrieval_relevance"] == 39.7
+    assert result["grounding_score"] >= 90.0
+    assert result["composite_score"] >= 70.0
 
 
 def test_retrieval_relevance_averages_top_two_chunks(scorer):

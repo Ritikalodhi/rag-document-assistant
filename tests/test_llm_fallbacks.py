@@ -1,6 +1,11 @@
 import src.llm as llm_module
 
 
+def setup_function():
+    with llm_module._DAILY_QUOTA_LOCK:
+        llm_module._DAILY_QUOTA_EXHAUSTED_MODELS.clear()
+
+
 def test_audit_and_normalize_answer_is_noop_for_learning_rate_value():
     answer = "**Learning Rate:** 0.001 with a cosine schedule"
 
@@ -106,7 +111,12 @@ def test_invoke_uses_configured_fallback(monkeypatch):
 
 
 def test_quota_exhaustion_does_not_retry_same_model(monkeypatch):
-    primary = CountingLLM([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
+    primary = CountingLLM([
+        RuntimeError(
+            "429 RESOURCE_EXHAUSTED: Quota exceeded for requests per day. "
+            "Please retry in 13h."
+        )
+    ])
     manager = _make_manager(primary, max_retries=3)
     sleeps = []
     monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
@@ -114,10 +124,56 @@ def test_quota_exhaustion_does_not_retry_same_model(monkeypatch):
     assert manager._invoke_with_retry(primary, "question") is None
     assert primary.calls == 1
     assert sleeps == []
+    assert manager._invoke_with_retry(primary, "question") is None
+    assert primary.calls == 1
+
+
+def test_daily_quota_model_is_skipped_for_other_manager_instances():
+    exhausted = CountingLLM([
+        RuntimeError("429 RESOURCE_EXHAUSTED quota per day; retry in 13h")
+    ])
+    first = _make_manager(exhausted)
+    assert first._invoke_with_retry(exhausted, "question") is None
+
+    should_not_call = CountingLLM()
+    second = _make_manager(should_not_call)
+    assert second._invoke_with_retry(should_not_call, "question") is None
+    assert should_not_call.calls == 0
+
+
+def test_temporary_429_retries_with_bounded_jitter(monkeypatch):
+    primary = CountingLLM([
+        RuntimeError("429 RESOURCE_EXHAUSTED: temporary rate limit")
+    ])
+    manager = _make_manager(primary, max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(llm_module.random, "uniform", lambda low, high: high)
+
+    assert manager._invoke_with_retry(primary, "question") == "fallback answer"
+    assert primary.calls == 2
+    assert sleeps == [0.25]
+
+
+def test_temporary_429_with_long_retry_after_fails_over_immediately(monkeypatch):
+    primary = CountingLLM([
+        RuntimeError("429 RESOURCE_EXHAUSTED: rate limit; retry in 5s")
+    ])
+    fallback = CountingLLM()
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    assert manager._invoke("question") == "fallback answer"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert sleeps == []
 
 
 def test_quota_exhaustion_moves_to_next_fallback_model():
-    primary = CountingLLM([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
+    primary = CountingLLM([
+        RuntimeError("429 RESOURCE_EXHAUSTED: daily quota exceeded; retry in 13h")
+    ])
     fallback = CountingLLM()
     manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
 
@@ -157,31 +213,75 @@ def test_permission_error_is_not_retried(monkeypatch):
 
 
 def test_transient_failure_keeps_existing_retry_behavior(monkeypatch):
-    primary = CountingLLM([RuntimeError("503 service unavailable")])
+    primary = CountingLLM([RuntimeError("temporary connection failure")])
     manager = _make_manager(primary, max_retries=3)
     sleeps = []
     monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(llm_module.random, "uniform", lambda low, high: high)
 
     assert manager._invoke_with_retry(primary, "question") == "fallback answer"
     assert primary.calls == 2
-    assert sleeps == [1.0]
+    assert sleeps == [0.25]
 
 
-def test_transient_timeout_uses_all_configured_attempts(monkeypatch):
+def test_transient_timeout_fails_over_without_repeating_same_model(monkeypatch):
     primary = CountingLLM([TimeoutError("request timed out") for _ in range(3)])
     manager = _make_manager(primary, max_retries=3)
     sleeps = []
     monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
 
     assert manager._invoke_with_retry(primary, "question") is None
+    assert primary.calls == 1
+    assert sleeps == []
+
+
+def test_timeout_uses_next_model_without_retry():
+    primary = CountingLLM([TimeoutError("request timed out")])
+    fallback = CountingLLM()
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+
+    assert manager._invoke("question") == "fallback answer"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+
+
+def test_connection_failure_retries_with_backoff_then_falls_back(monkeypatch):
+    primary = CountingLLM([
+        ConnectionError("connection reset by peer"),
+        ConnectionError("connection reset by peer"),
+        ConnectionError("connection reset by peer"),
+    ])
+    fallback = CountingLLM()
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(llm_module.random, "uniform", lambda low, high: low)
+
+    assert manager._invoke("question") == "fallback answer"
     assert primary.calls == 3
-    assert sleeps == [1.0, 2.0]
+    assert fallback.calls == 1
+    assert len(sleeps) == 2
+    assert 0 < sleeps[0] <= llm_module._RETRY_MAX_DELAY
+
+
+def test_503_fails_over_to_next_model_without_retry_or_wait(monkeypatch):
+    primary = CountingLLM([RuntimeError("503 service unavailable")])
+    fallback = CountingLLM()
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+
+    assert manager._invoke("question") == "fallback answer"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    assert sleeps == []
 
 
 def test_all_quota_exhausted_models_keep_final_error_behavior():
-    primary = CountingLLM([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
-    fallback_a = CountingLLM([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
-    fallback_b = CountingLLM([RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")])
+    daily_quota = RuntimeError("429 RESOURCE_EXHAUSTED: daily quota exceeded; retry in 13h")
+    primary = CountingLLM([daily_quota])
+    fallback_a = CountingLLM([daily_quota])
+    fallback_b = CountingLLM([daily_quota])
     manager = _make_manager(
         primary,
         [("fallback-a", fallback_a), ("fallback-b", fallback_b)],
@@ -218,6 +318,60 @@ def test_stream_uses_configured_fallback(monkeypatch):
     manager._configure_default_fallbacks()
 
     assert "".join(manager.stream_answer("context", "question")) == "fallback answer"
+
+
+def test_stream_daily_quota_skips_model_and_uses_fallback():
+    class QuotaStream:
+        calls = 0
+
+        def stream(self, prompt):
+            self.calls += 1
+            raise RuntimeError("429 RESOURCE_EXHAUSTED quota per day; retry in 13h")
+
+    primary = QuotaStream()
+    fallback = FakeLLM("fallback")
+    manager = _make_manager(primary, [("fallback", fallback)], max_retries=3)
+
+    assert "".join(manager.stream_answer("context", "question")) == "fallback answer"
+    assert primary.calls == 1
+
+
+def test_stream_temporary_429_retries_like_non_streaming(monkeypatch):
+    class RateLimitedStream:
+        def __init__(self):
+            self.calls = 0
+
+        def stream(self, prompt):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED: rate limit; retry in 2s")
+            yield FakeResponse()
+
+    primary = RateLimitedStream()
+    manager = _make_manager(primary, max_retries=3)
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", sleeps.append)
+    monkeypatch.setattr(llm_module.random, "uniform", lambda low, high: low)
+
+    assert "".join(manager.stream_answer("context", "question")) == "fallback answer"
+    assert primary.calls == 2
+    assert len(sleeps) == 1
+    assert 0 < sleeps[0] <= llm_module._RETRY_MAX_DELAY
+
+
+def test_stream_all_model_failures_emit_one_failure_sentinel():
+    class FailedStream:
+        def stream(self, prompt):
+            raise RuntimeError("503 service unavailable")
+
+    manager = _make_manager(
+        FailedStream(),
+        [("fallback", FailedStream())],
+    )
+
+    assert list(manager.stream_answer("context", "question")) == [
+        llm_module.STREAM_ALL_MODELS_FAILED_MESSAGE
+    ]
 
 
 def test_normal_answer_prompt_requires_multi_chunk_synthesis():

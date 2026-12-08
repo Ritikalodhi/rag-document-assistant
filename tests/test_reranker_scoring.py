@@ -134,6 +134,26 @@ def test_rerank_cross_encoder_can_demote_top_candidate(monkeypatch):
     assert results[1].document.page_content == "doc1"
 
 
+def test_relevant_chunk_survives_reranking_when_dense_score_is_lower():
+    relevant = _cand("screened articles databases snowballing", 35.0)
+    noisy = _cand("unrelated background summary", 95.0)
+    reranker = CrossEncoderReranker.__new__(CrossEncoderReranker)
+    reranker._available = True
+    reranker._score_batch = lambda query, docs: [
+        0.99 if "screened articles" in doc.page_content else 0.01
+        for doc in docs
+    ]
+
+    results = reranker.rerank(
+        "How were articles screened and databases searched?",
+        [noisy, relevant],
+        top_k=1,
+    )
+
+    assert len(results) == 1
+    assert results[0].document.page_content == relevant[0].page_content
+
+
 def test_rerank_top_k(reranker_unavailable):
     cands = [_cand(f"doc {i}", 10.0 * (i + 1)) for i in range(5)]
     results = reranker_unavailable.rerank("q", cands, top_k=3)
