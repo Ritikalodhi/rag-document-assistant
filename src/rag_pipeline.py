@@ -690,15 +690,18 @@ class RAGPipeline:
         # can trigger unnecessary LLM calls.
         if is_table:
             normal_results = []
+            # Keep support small when table chunks were found; otherwise the
+            # support pool is the only evidence, so use the full merge budget.
+            support_k = 2 if priority_results else min(max(k, 5), 8)
             normal_started = time.perf_counter()
             try:
                 if self.use_reranker:
                     normal_results = self.retriever.retrieve_reranked(
-                        rewritten_query, k=2, filter=filter
+                        rewritten_query, k=support_k, filter=filter
                     )
                 else:
                     normal_results = self.retriever.retrieve_with_scores(
-                        rewritten_query, k=2, filter=filter
+                        rewritten_query, k=support_k, filter=filter
                     )
             except Exception as exc:
                 logger.warning(f"Supporting retrieval for table query failed: {exc}")
